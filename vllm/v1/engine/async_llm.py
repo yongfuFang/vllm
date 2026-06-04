@@ -35,6 +35,7 @@ from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.observability import ObservabilityIntegration
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
@@ -44,6 +45,7 @@ from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer, log_tracing_disabled_warning
+from vllm.tracing.otel import is_otel_available
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe
@@ -168,12 +170,25 @@ class AsyncLLM(EngineClient):
         )
 
         # Converts EngineCoreOutputs --> RequestOutput.
+        # OutputProcessor (converts EngineCoreOutputs --> RequestOutput).
+        # Create observability integration for enhanced tracing
+        self.observability_integration: ObservabilityIntegration | None = None
+        tracer = None
+        if tracing_endpoint is not None and is_otel_available():
+            from opentelemetry import trace
+
+            tracer = trace.get_tracer("vllm.observability")
+            self.observability_integration = ObservabilityIntegration(
+                config=self.observability_config,
+                tracer=tracer,
+            )
         self.output_processor = OutputProcessor(
             renderer.tokenizer,
             log_stats=self.log_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
+            observability_integration=self.observability_integration,
         )
 
         # EngineCore (starts the engine in background process).
@@ -404,12 +419,17 @@ class AsyncLLM(EngineClient):
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        metrics: Mapping[str, object] | None = None,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
         if self.errored:
             raise EngineDeadError()
 
-        if trace_headers and self.observability_config.otlp_traces_endpoint is None:
+        if (
+            trace_headers
+            and self.observability_config.otlp_traces_endpoint is None
+            and not self.observability_config.token_level_profiling
+        ):
             log_tracing_disabled_warning()
             trace_headers = None
 
@@ -443,6 +463,7 @@ class AsyncLLM(EngineClient):
                 data_parallel_rank,
                 session_id,
                 kv_hints,
+                metrics,
             )
 
         # Convert Input --> Request.
@@ -484,6 +505,7 @@ class AsyncLLM(EngineClient):
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
                     kv_hints=kv_hints,
+                    metrics=metrics,
                 )
             else:
                 # Raw prompts require tokenization and possibly multimodal
@@ -501,6 +523,7 @@ class AsyncLLM(EngineClient):
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
                     kv_hints=kv_hints,
+                    metrics=metrics,
                 )
             prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
 
@@ -523,7 +546,9 @@ class AsyncLLM(EngineClient):
         params = request.params
 
         if is_pooling or params.n == 1:
-            await self._add_request(request, prompt_text, None, 0, queue)
+            await self._add_request(
+                request, prompt_text, None, 0, queue, trace_headers=trace_headers
+            )
             return queue
 
         parent_params = params
@@ -543,7 +568,12 @@ class AsyncLLM(EngineClient):
         try:
             for idx, child_request in enumerate(child_requests):
                 self.output_processor.add_request(
-                    child_request, prompt_text, parent_request, idx, queue
+                    child_request,
+                    prompt_text,
+                    parent_request,
+                    idx,
+                    queue,
+                    trace_headers=trace_headers,
                 )
 
             for child_request in child_requests:
@@ -562,6 +592,7 @@ class AsyncLLM(EngineClient):
         parent_req: ParentRequest | None,
         index: int,
         queue: RequestOutputCollector,
+        trace_headers: Mapping[str, str] | None = None,
     ):
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
@@ -569,13 +600,25 @@ class AsyncLLM(EngineClient):
             self.check_admission(request_id=request.request_id)
 
         # Register locally before the first await so concurrent tasks see this request.
-        self.output_processor.add_request(request, prompt, parent_req, index, queue)
+        self.output_processor.add_request(
+            request, prompt, parent_req, index, queue, trace_headers=trace_headers
+        )
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)
 
         if self.log_requests:
-            logger.info("Added request %s.", request.request_id)
+            trace_headers = request.trace_headers
+            logger.info(
+                "Added request %s traceId: [%s], rpcId: [%s], requestId: [%s],"
+                " otlpTraceId: [%s], appKeyId: [%s].",
+                request.request_id,
+                trace_headers.get("SOFA-TraceId", None) if trace_headers else None,
+                trace_headers.get("SOFA-RpcId", None) if trace_headers else None,
+                trace_headers.get("X-Request-ID", None) if trace_headers else None,
+                trace_headers.get("traceparent", None) if trace_headers else None,
+                trace_headers.get("X-AIGW-APP-KeyId", None) if trace_headers else None,
+            )
 
     async def _add_streaming_input_request(
         self,
@@ -590,6 +633,7 @@ class AsyncLLM(EngineClient):
         data_parallel_rank: int | None = None,
         session_id: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        metrics: Mapping[str, object] | None = None,
     ) -> RequestOutputCollector:
         self._validate_streaming_input_sampling_params(sampling_params)
 
@@ -603,6 +647,7 @@ class AsyncLLM(EngineClient):
             data_parallel_rank=data_parallel_rank,
             session_id=session_id,
             kv_hints=kv_hints,
+            metrics=metrics,
         )
 
         if not sampling_params.skip_clone:
@@ -649,7 +694,9 @@ class AsyncLLM(EngineClient):
                     prompt_text, _, _ = extract_prompt_components(
                         self.model_config, input_chunk.prompt
                     )
-                    await self._add_request(req, prompt_text, None, 0, queue)
+                    await self._add_request(
+                        req, prompt_text, None, 0, queue, trace_headers=trace_headers
+                    )
                     any_added = True
             except (asyncio.CancelledError, GeneratorExit):
                 cancelled = True
@@ -664,7 +711,9 @@ class AsyncLLM(EngineClient):
                     if any_added:
                         # Send empty final request to indicate that inputs have
                         # finished. Don't send if cancelled (session was aborted).
-                        await self._add_request(final_req, None, None, 0, queue)
+                        await self._add_request(
+                            final_req, None, None, 0, queue, trace_headers=trace_headers
+                        )
                     elif not errored:
                         queue.put(STREAM_FINISHED)
 
@@ -714,6 +763,7 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        metrics: Mapping[str, object] | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -756,6 +806,7 @@ class AsyncLLM(EngineClient):
                 prompt_text=prompt_text,
                 reasoning_ended=reasoning_ended,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
+                metrics=metrics,
             )
 
             # The output_handler task pushes items into the queue.
@@ -776,9 +827,9 @@ class AsyncLLM(EngineClient):
         # If the request is disconnected by the client, generate()
         # is cancelled or the generator is garbage collected. So,
         # we abort the request if we end up here.
-        except (asyncio.CancelledError, GeneratorExit):
+        except (asyncio.CancelledError, GeneratorExit) as e:
             if q is not None:
-                await self.abort(q.request_id, internal=True)
+                await self.abort(q.request_id, internal=True, error=e)
             if self.log_requests:
                 logger.info("Request %s aborted.", request_id)
             raise
@@ -909,13 +960,18 @@ class AsyncLLM(EngineClient):
         self.output_handler = asyncio.create_task(output_handler())
 
     async def abort(
-        self, request_id: str | Iterable[str], internal: bool = False
+        self,
+        request_id: str | Iterable[str],
+        internal: bool = False,
+        error: BaseException | None = None,
     ) -> None:
         """Abort RequestId in OutputProcessor and EngineCore."""
         request_ids = (
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
         )
-        all_request_ids = self.output_processor.abort_requests(request_ids, internal)
+        all_request_ids = self.output_processor.abort_requests(
+            request_ids, internal, error=error
+        )
         await self.engine_core.abort_requests_async(all_request_ids)
 
         if self.log_requests:

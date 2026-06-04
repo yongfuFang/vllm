@@ -311,6 +311,8 @@ class SchedulerOutput:
     # Deprecated: cascade attention has been removed, so this is always empty.
     # Kept for out-of-tree schedulers and workers.
     num_common_prefix_blocks: list[int] = field(default_factory=list)
+    # Timestamp when this scheduler output was created (for tracing).
+    scheduled_at: float = 0.0
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

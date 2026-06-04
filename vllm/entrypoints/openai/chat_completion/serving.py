@@ -298,6 +298,9 @@ class OpenAIServingChat(GenerateBaseServing):
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
+        # Record API server arrival and multimodal loading timing for tracing.
+        api_server_arrival_time = time.time()
+
         # Streaming response
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
@@ -305,7 +308,12 @@ class OpenAIServingChat(GenerateBaseServing):
         parser: Parser | None = None
         if self.parser_cls is not None:
             parser = self._make_parser(request, tokenizer, chat_template_kwargs)
+
+        mm_load_start_ts = time.time()
         result = await self.render_chat_request(request)
+        # Record multimodal loading end time
+        mm_load_end_ts = time.time()
+
         if isinstance(result, ErrorResponse):
             return result
 
@@ -362,19 +370,28 @@ class OpenAIServingChat(GenerateBaseServing):
                     self.default_sampling_params,
                 )
 
-            self._log_inputs(
-                sub_request_id,
-                engine_input,
-                params=sampling_params,
-                lora_request=lora_request,
-            )
-
             trace_headers = (
                 None
                 if raw_request is None
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(request, raw_request)
+
+            self._log_inputs(
+                sub_request_id,
+                engine_input,
+                params=sampling_params,
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+            )
+
+            # Build metrics dict for observability. process_input_finish_time
+            # will be set in InputProcessor.
+            metrics = {
+                "api_server_arrival_time": api_server_arrival_time,
+                "mm_load_start_ts": mm_load_start_ts,
+                "mm_load_end_ts": mm_load_end_ts,
+            }
 
             if isinstance(sampling_params, BeamSearchParams):
                 generator = self.beam_search(
@@ -395,6 +412,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
+                    metrics=metrics,
                     **self._engine_reasoning_kwargs(
                         request, parser, chat_template_kwargs, prompt_token_ids
                     ),

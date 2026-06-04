@@ -114,6 +114,7 @@ class BaseServing:
         inputs: PromptType | EngineInput,
         params: SamplingParams | BeamSearchParams | None,
         lora_request: LoRARequest | None,
+        trace_headers: Mapping[str, str] | None = None,
     ) -> None:
         if self.request_logger is None:
             return
@@ -127,6 +128,7 @@ class BaseServing:
             components.embeds,
             params=params,
             lora_request=lora_request,
+            trace_headers=trace_headers,
         )
 
     @staticmethod

@@ -262,8 +262,18 @@ class RequestStateStats:
     num_generation_tokens: int = 0
     num_preemptions: int = 0
 
+    # This is api server frontend timestamp (wall-clock)
+    api_server_arrival_time: float = 0.0
+
     # This is an engine frontend timestamp (wall-clock)
     arrival_time: float = 0.0
+
+    # This is the timestamp when input processing is finished (wall-clock)
+    process_input_finish_time: float = 0.0
+
+    # These are multimodal loading timestamps
+    mm_load_start_ts: float = 0.0
+    mm_load_end_ts: float = 0.0
 
     # These are engine core timestamps (monotonic)
     queued_ts: float = 0.0
@@ -273,6 +283,8 @@ class RequestStateStats:
 
     # first token latency
     first_token_latency: float = 0.0
+    output_token_queued_latency: float = 0.0
+    output_token_process_latency: float = 0.0
 
     # Track if this request is corrupted (NaNs in logits)
     is_corrupted: bool = False
@@ -302,6 +314,8 @@ class FinishedRequestStats:
     mean_time_per_output_token: float = 0.0
     is_corrupted: bool = False
     num_cached_tokens: int = 0
+    modalities: set[str] | None = None
+    """The modalities of the request, e.g., {'image'}, {'video'}, {'audio', 'image'}."""
 
 
 @dataclass
@@ -586,6 +600,7 @@ class IterationStats:
         max_tokens_param: int | None,
         req_stats: RequestStateStats,
         num_cached_tokens: int = 0,
+        modalities: set[str] | None = None,
     ):
         e2e_latency = self._time_since(req_stats.arrival_time)
 
@@ -626,6 +641,7 @@ class IterationStats:
             mean_time_per_output_token=mean_time_per_output_token,
             is_corrupted=req_stats.is_corrupted,
             num_cached_tokens=num_cached_tokens,
+            modalities=modalities,
         )
         self.finished_requests.append(finished_req)
 

@@ -385,6 +385,7 @@ class InputProcessor:
         resumable: bool = False,
         session_id: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        metrics: Mapping[str, object] | None = None,
     ) -> EngineCoreRequest:
         watermarking = self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
@@ -473,6 +474,14 @@ class InputProcessor:
                         parameter="prompt_logprob_token_ids",
                         value=len(rows),
                     )
+
+            # Keep enough logprobs for both tracing and the request.
+            trace_logprobs = getattr(self.observability_config, "trace_logprobs", None)
+            if trace_logprobs is not None and trace_logprobs > 0:
+                sampling_params.logprobs = max(
+                    sampling_params.logprobs or 0, trace_logprobs
+                )
+
             # If unset max tokens, then generate up to the max_model_len.
             if sampling_params.max_tokens is None:
                 sampling_params.max_tokens = (
@@ -535,6 +544,11 @@ class InputProcessor:
                     )
                 )
 
+        # Record process input finish time for observability
+        process_input_finish_time = time.time()
+        metrics = dict(metrics or {})
+        metrics["process_input_finish_time"] = process_input_finish_time
+
         return EngineCoreRequest(
             request_id=request_id,
             prompt_token_ids=prompt_token_ids,
@@ -552,6 +566,7 @@ class InputProcessor:
             resumable=resumable,
             session_id=session_id,
             kv_hints=kv_hints,
+            metrics=metrics,
         )
 
     def _validate_prompt_len(
