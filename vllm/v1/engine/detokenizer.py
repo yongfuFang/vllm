@@ -88,6 +88,8 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
             self.stop_buffer_length = max(len(s) for s in self.stop) - 1
         else:
             self.stop_buffer_length = 0
+        # TODO(wengang.cwg): Replace the temporary zero-length stop buffer.
+        self.stop_buffer_length = 0
         self._last_output_text_offset: int = 0
 
         # Generation data
