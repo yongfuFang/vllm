@@ -223,6 +223,13 @@ class PoolingBaseServing(ABC, BaseServing):
         self,
         request: AnyRequest | AnyPoolingRequest,
     ) -> ErrorResponse | None:
+        # Tolerate any model name in the request: silently replace with the
+        # first served base model name so that clients sending "auto" or an
+        # arbitrary model name still get routed correctly.
+        if request.model == "auto" or not self._is_model_supported(request.model):
+            request.model = self.models.base_model_paths[0].name
+            return None
+
         if self._is_model_supported(request.model):
             return None
         if request.model in self.models.lora_requests:
