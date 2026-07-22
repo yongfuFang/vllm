@@ -48,6 +48,27 @@ def merge_kwargs(
     return defaults | {k: v for k, v in overrides.items() if v not in unset_values}
 
 
+def _normalize_thinking_kwargs(
+    kwargs: dict[str, Any] | None,
+) -> dict[str, Any]:
+    normalized = dict(kwargs or {})
+
+    thinking = normalized.get("thinking")
+    enable_thinking = normalized.get("enable_thinking")
+
+    if thinking is None and enable_thinking is not None:
+        normalized["thinking"] = enable_thinking
+    elif enable_thinking is None and thinking is not None:
+        normalized["enable_thinking"] = thinking
+    elif thinking != enable_thinking:
+        raise VLLMValidationError(
+            "`thinking` and `enable_thinking` must match when both are set.",
+            parameter="chat_template_kwargs",
+        )
+
+    return normalized
+
+
 def recursively_merge_kwargs(
     defaults: dict[str, Any] | None,
     overrides: dict[str, Any] | None,
@@ -100,6 +121,13 @@ class ChatParams:
 
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "chat_template_kwargs",
+            _normalize_thinking_kwargs(self.chat_template_kwargs),
+        )
 
     def with_defaults(
         self,
