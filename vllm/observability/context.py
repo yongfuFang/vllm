@@ -43,6 +43,7 @@ class ObservableContext:
     events: list["EngineCoreEvent"] = field(default_factory=list)
     num_cached_tokens: int | None = None
     not_empty: bool = False
+    _first_scheduled_time: int | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def from_new_request(
@@ -89,7 +90,9 @@ class ObservableContext:
 
         self.not_empty = True
         new_tokens_num = len(new_token_ids)
-        first_schedule_time = self.scheduled_time[0] if self.scheduled_time else 0
+        if self._first_scheduled_time is None:
+            self._first_scheduled_time = iter_stats.token_scheduled_time
+        first_schedule_time = self._first_scheduled_time
 
         for _ in range(new_tokens_num):
             self.iter_total_tokens_count.append(iter_stats.iter_total_tokens_count)

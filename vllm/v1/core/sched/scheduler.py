@@ -2295,7 +2295,11 @@ class Scheduler(SchedulerInterface):
                         iter_batch_size=iter_batch_size,
                         token_scheduled_time=schedule_time,
                         token_output_time=token_output_time,
-                        num_cached_tokens=request.num_cached_tokens,
+                        num_cached_tokens=(
+                            prefill_stats.num_cached_tokens
+                            if prefill_stats is not None
+                            else 0
+                        ),
                     )
 
                 # Add EngineCoreOutput for this Request.

@@ -73,7 +73,8 @@ def do_enhanced_tracing(
 
     # Extract trace context
     trace_context = extract_trace_context(
-        trace_headers or engine_core_output.trace_headers if engine_core_output else None
+        trace_headers
+        or (engine_core_output.trace_headers if engine_core_output else None)
     )
 
     # Calculate prompt length
@@ -298,12 +299,12 @@ def _set_observable_context_attributes(
         if ctx.candidate_token_ids:
             span.set_attribute(
                 SpanAttributes.GEN_AI_RESPONSE_PER_TOKEN_CANDIDATE_TOKEN_IDS,
-                orjson.dumps(ctx.candidate_token_ids)
+                orjson.dumps(ctx.candidate_token_ids).decode("utf-8"),
             )
         if ctx.candidate_decoded_tokens:
             span.set_attribute(
                 SpanAttributes.GEN_AI_RESPONSE_PER_TOKEN_CANDIDATE_DECODED_TOKENS,
-                orjson.dumps(ctx.candidate_decoded_tokens)
+                orjson.dumps(ctx.candidate_decoded_tokens).decode("utf-8"),
             )
         if ctx.candidate_token_probs:
             rounded_probs = [
@@ -312,32 +313,32 @@ def _set_observable_context_attributes(
             ]
             span.set_attribute(
                 SpanAttributes.GEN_AI_RESPONSE_PER_TOKEN_CANDIDATE_TOKENS_LOGPROBS,
-                orjson.dumps(rounded_probs)
+                orjson.dumps(rounded_probs).decode("utf-8"),
             )
         if ctx.iter_batch_size:
             span.set_attribute(
                 SpanAttributes.GEN_AI_ITERATION_PER_TOKEN_BATCH_SIZE,
-                orjson.dumps(ctx.iter_batch_size)
+                orjson.dumps(ctx.iter_batch_size).decode("utf-8"),
             )
         if ctx.iter_waiting_size:
             span.set_attribute(
                 SpanAttributes.GEN_AI_ITERATION_PER_TOKEN_WAITING_SIZE,
-                orjson.dumps(ctx.iter_waiting_size)
+                orjson.dumps(ctx.iter_waiting_size).decode("utf-8"),
             )
         if ctx.iter_total_tokens_count:
             span.set_attribute(
                 SpanAttributes.GEN_AI_ITERATION_PER_TOKEN_TOTAL_TOKENS,
-                orjson.dumps(ctx.iter_total_tokens_count)
+                orjson.dumps(ctx.iter_total_tokens_count).decode("utf-8"),
             )
         if ctx.token_time:
             span.set_attribute(
                 SpanAttributes.GEN_AI_LATENCY_PER_TOKEN_GENERATION_TIME,
-                orjson.dumps(ctx.token_time)
+                orjson.dumps(ctx.token_time).decode("utf-8"),
             )
         if ctx.scheduled_time:
             span.set_attribute(
                 SpanAttributes.GEN_AI_LATENCY_PER_TOKEN_SCHEDULED_TIME,
-                orjson.dumps(ctx.scheduled_time)
+                orjson.dumps(ctx.scheduled_time).decode("utf-8"),
             )
         if ctx.num_cached_tokens is not None:
             span.set_attribute(
