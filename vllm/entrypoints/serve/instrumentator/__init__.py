@@ -20,3 +20,9 @@ def register_instrumentator_api_routers(app: FastAPI):
     from .offline_docs import attach_router as offline_docs_attach_router
 
     offline_docs_attach_router(app)
+
+    from vllm.entrypoints.serve.dev.server_info.api_router import (
+        attach_router as server_info_attach_router,
+    )
+
+    server_info_attach_router(app)

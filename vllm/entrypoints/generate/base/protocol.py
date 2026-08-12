@@ -4,7 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import json
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import (
     BaseModel,
@@ -20,6 +20,9 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.sampling_params import StructuredOutputsParams
+
+if TYPE_CHECKING:
+    from vllm.v1.metrics.stats import RequestStateStats
 
 logger = init_logger(__name__)
 
@@ -129,6 +132,28 @@ class PerRequestMetrics(OpenAIBaseModel):
     speculative_decoding: SpeculativeDecodingMetrics | None = None
 
 
+class FinishedStatsMetadata(OpenAIBaseModel):
+    """AIGW latency metadata. All fields are in milliseconds."""
+
+    e2e_latency: float = 0.0
+    ttft_latency: float = 0.0
+    queue_latency: float = 0.0
+
+    @classmethod
+    def from_request_metrics(
+        cls, metrics: "RequestStateStats | None"
+    ) -> "FinishedStatsMetadata | None":
+        if metrics is None:
+            return None
+        if metrics.finished_ts == 0.0:
+            return cls()
+        return cls(
+            e2e_latency=(metrics.finished_ts - metrics.arrival_time) * 1000,
+            ttft_latency=(metrics.first_token_ts - metrics.scheduled_ts) * 1000,
+            queue_latency=(metrics.scheduled_ts - metrics.queued_ts) * 1000,
+        )
+
+
 class RequestResponseMetadata(BaseModel):
     request_id: str
     final_usage_info: UsageInfo | None = None
@@ -223,8 +248,8 @@ def validate_structural_tag_response_format(
 
     if isinstance(response_format, dict):
         try:
-            response_format = TypeAdapter(
-                AnyStructuralTagResponseFormat
+            response_format = TypeAdapter[AnyStructuralTagResponseFormat](
+                cast(Any, AnyStructuralTagResponseFormat)
             ).validate_python(response_format)
         except ValidationError as exc:
             raise VLLMValidationError(

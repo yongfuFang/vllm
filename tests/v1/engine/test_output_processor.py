@@ -341,6 +341,75 @@ def test_request_stream_interval_raises_but_not_below_engine_default(
     assert not output_processor.has_unfinished_requests()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_aigw_cache_breakdown_and_finished_timestamp_are_forwarded_once():
+    output_processor = OutputProcessor(tokenizer=None, log_stats=True)
+    detokenizer = MagicMock()
+    detokenizer.update.return_value = None
+    detokenizer.get_next_output_text.return_value = "generated"
+    detokenizer.output_token_ids = [3]
+    logprobs_processor = MagicMock()
+    logprobs_processor.prompt_logprobs = None
+    logprobs_processor.logprobs = None
+    logprobs_processor.cumulative_logprob = 0.0
+
+    request_state = RequestState(
+        request_id="request-int",
+        external_req_id="request-ext",
+        parent_req=None,
+        request_index=0,
+        lora_request=None,
+        output_kind=RequestOutputKind.FINAL_ONLY,
+        prompt="prompt",
+        prompt_token_ids=[1, 2],
+        prompt_embeds=None,
+        logprobs_processor=logprobs_processor,
+        detokenizer=detokenizer,
+        max_tokens_param=1,
+        arrival_time=time.time() - 1,
+        queue=None,
+        log_stats=True,
+        stream_interval=1,
+    )
+    output_processor.request_states[request_state.request_id] = request_state
+    output_processor.external_req_ids[request_state.external_req_id].append(
+        request_state.request_id
+    )
+
+    prefill_stats = PrefillStats()
+    prefill_stats.set(
+        num_prompt_tokens=2,
+        num_local_cached_tokens=1,
+        num_external_cached_tokens=1,
+    )
+    engine_output = EngineCoreOutput(
+        request_id=request_state.request_id,
+        new_token_ids=[3],
+        finish_reason=FinishReason.STOP,
+        prefill_stats=prefill_stats,
+    )
+    iteration_stats = IterationStats()
+    processed = output_processor.process_outputs(
+        [engine_output],
+        engine_core_timestamp=time.monotonic(),
+        iteration_stats=iteration_stats,
+    )
+
+    assert len(processed.request_outputs) == 1
+    final_output = processed.request_outputs[0]
+    assert isinstance(final_output, RequestOutput)
+    assert final_output.num_cached_tokens == 2
+    assert final_output.num_local_cached_tokens == 1
+    assert final_output.num_external_cached_tokens == 1
+    assert final_output.metrics is not None
+    assert final_output.metrics.finished_ts == pytest.approx(
+        iteration_stats.iteration_timestamp
+    )
+    assert len(iteration_stats.finished_requests) == 1
+    assert iteration_stats.finished_requests[0].request_id == "request-ext"
+
+
 def _validate_logprobs(
     gen_tokens: dict[str, list[int]],
     gen_logprobs: dict[str, SampleLogprobs | None],

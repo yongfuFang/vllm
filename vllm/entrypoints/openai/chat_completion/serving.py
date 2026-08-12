@@ -13,6 +13,7 @@ from fastapi import Request
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
+    FinishedStatsMetadata,
     FunctionCall,
     PerRequestMetrics,
     RequestResponseMetadata,
@@ -92,6 +93,8 @@ def _make_prompt_tokens_details(
     num_cached_tokens: int | None,
     num_cache_creation_tokens: int | None,
     mm_token_counts: dict[str, int] | None,
+    num_local_cached_tokens: int | None = None,
+    num_external_cached_tokens: int | None = None,
 ) -> PromptTokenUsageInfo | None:
     """Build ``prompt_tokens_details`` from cached + multimodal token counts."""
     if not enable_prompt_tokens_details:
@@ -99,12 +102,16 @@ def _make_prompt_tokens_details(
     if (
         num_cached_tokens is None
         and num_cache_creation_tokens is None
+        and num_local_cached_tokens is None
+        and num_external_cached_tokens is None
         and not mm_token_counts
     ):
         return None
     return PromptTokenUsageInfo(
         cached_tokens=num_cached_tokens,
         created_cache_tokens=num_cache_creation_tokens,
+        l1_cached_tokens=num_local_cached_tokens,
+        l2_cached_tokens=num_external_cached_tokens,
         multimodal_tokens=mm_token_counts or None,
     )
 
@@ -507,6 +514,9 @@ class OpenAIServingChat(GenerateBaseServing):
         num_prompt_tokens = 0
         num_cached_tokens = None
         num_cache_creation_tokens = None
+        num_local_cached_tokens = None
+        num_external_cached_tokens = None
+        prompt_tokens_details: PromptTokenUsageInfo | None = None
         tools_streamed = [False] * num_choices
 
         if isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam):
@@ -555,6 +565,16 @@ class OpenAIServingChat(GenerateBaseServing):
                 if first_iteration:
                     num_cached_tokens = res.num_cached_tokens
                     num_cache_creation_tokens = res.num_cache_creation_tokens
+                    num_local_cached_tokens = res.num_local_cached_tokens
+                    num_external_cached_tokens = res.num_external_cached_tokens
+                    prompt_tokens_details = _make_prompt_tokens_details(
+                        self.enable_prompt_tokens_details,
+                        num_cached_tokens,
+                        num_cache_creation_tokens,
+                        mm_token_counts,
+                        num_local_cached_tokens,
+                        num_external_cached_tokens,
+                    )
                     # Send first response for each request.n (index) with
                     # the role
                     role = self.get_chat_request_role(request)
@@ -601,6 +621,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                     if self._include_reasoning_tokens_details
                                     else None
                                 ),
+                                prompt_tokens_details=prompt_tokens_details,
                             )
 
                         data = chunk.model_dump_json(exclude_unset=True)
@@ -642,6 +663,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                             if self._include_reasoning_tokens_details
                                             else None
                                         ),
+                                        prompt_tokens_details=prompt_tokens_details,
                                     )
 
                                 data = chunk.model_dump_json(exclude_unset=True)
@@ -873,6 +895,8 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cached_tokens,
                     num_cache_creation_tokens,
                     mm_token_counts,
+                    num_local_cached_tokens,
+                    num_external_cached_tokens,
                 )
 
                 # In streaming, metrics ride on this final usage chunk, which is
@@ -904,6 +928,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     usage=final_usage,
                     system_fingerprint=self.system_fingerprint,
                     metrics=stream_per_request_metrics,
+                    metadata=FinishedStatsMetadata.from_request_metrics(
+                        last_res.metrics if last_res is not None else None
+                    ),
                 )
                 final_usage_data = final_usage_chunk.model_dump_json(
                     exclude_unset=True, exclude_none=True
@@ -1184,6 +1211,8 @@ class OpenAIServingChat(GenerateBaseServing):
             final_res.num_cached_tokens,
             final_res.num_cache_creation_tokens,
             mm_token_counts,
+            final_res.num_local_cached_tokens,
+            final_res.num_external_cached_tokens,
         )
 
         request_metadata.final_usage_info = usage
@@ -1221,6 +1250,7 @@ class OpenAIServingChat(GenerateBaseServing):
             kv_transfer_params=final_res.kv_transfer_params,
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
+            metadata=FinishedStatsMetadata.from_request_metrics(final_res.metrics),
         )
 
         # Log complete response if output logging is enabled

@@ -11,6 +11,7 @@ from fastapi import Request
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
+    FinishedStatsMetadata,
     PerRequestMetrics,
     RequestResponseMetadata,
 )
@@ -304,6 +305,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
         has_echoed = [False] * num_choices * num_prompts
         num_prompt_tokens = [0] * num_prompts
         num_cached_tokens = None
+        num_local_cached_tokens = None
+        num_external_cached_tokens = None
+        prompt_tokens_details: PromptTokenUsageInfo | None = None
         first_iteration = True
 
         stream_options = request.stream_options
@@ -318,8 +322,20 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 prompt_token_ids = res.prompt_token_ids
                 prompt_logprobs = res.prompt_logprobs
 
+                is_first_iteration = first_iteration
                 if first_iteration:
                     num_cached_tokens = res.num_cached_tokens
+                    num_local_cached_tokens = res.num_local_cached_tokens
+                    num_external_cached_tokens = res.num_external_cached_tokens
+                    if (
+                        self.enable_prompt_tokens_details
+                        and num_cached_tokens is not None
+                    ):
+                        prompt_tokens_details = PromptTokenUsageInfo(
+                            cached_tokens=num_cached_tokens,
+                            l1_cached_tokens=num_local_cached_tokens,
+                            l2_cached_tokens=num_external_cached_tokens,
+                        )
                     first_iteration = False
 
                 prompt_text = res.prompt
@@ -447,6 +463,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                             total_tokens=prompt_tokens + completion_tokens,
+                            prompt_tokens_details=(
+                                prompt_tokens_details if is_first_iteration else None
+                            ),
                         )
 
                     response_json = chunk.model_dump_json(exclude_unset=True)
@@ -458,12 +477,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
                 total_tokens=total_prompt_tokens + total_completion_tokens,
+                prompt_tokens_details=prompt_tokens_details,
             )
-
-            if self.enable_prompt_tokens_details and num_cached_tokens is not None:
-                final_usage_info.prompt_tokens_details = PromptTokenUsageInfo(
-                    cached_tokens=num_cached_tokens
-                )
 
             if include_usage:
                 # In streaming, metrics ride on this final usage chunk, which is
@@ -495,6 +510,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     usage=final_usage_info,
                     system_fingerprint=self.system_fingerprint,
                     metrics=stream_per_request_metrics,
+                    metadata=FinishedStatsMetadata.from_request_metrics(
+                        last_res.metrics if last_res is not None else None
+                    ),
                 )
                 final_usage_data = final_usage_chunk.model_dump_json(
                     exclude_unset=False, exclude_none=True
@@ -621,7 +639,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
             and last_final_res.num_cached_tokens is not None
         ):
             usage.prompt_tokens_details = PromptTokenUsageInfo(
-                cached_tokens=last_final_res.num_cached_tokens
+                cached_tokens=last_final_res.num_cached_tokens,
+                l1_cached_tokens=last_final_res.num_local_cached_tokens,
+                l2_cached_tokens=last_final_res.num_external_cached_tokens,
             )
 
         request_metadata.final_usage_info = usage
@@ -659,6 +679,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
             metrics=per_request_metrics,
+            metadata=FinishedStatsMetadata.from_request_metrics(
+                last_final_res.metrics if last_final_res is not None else None
+            ),
         )
 
     def _create_completion_logprobs(

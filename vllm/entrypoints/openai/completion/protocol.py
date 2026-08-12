@@ -12,6 +12,7 @@ import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     AnyResponseFormat,
+    FinishedStatsMetadata,
     MMPayload,
     PerRequestMetrics,
     StopParam,
@@ -695,6 +696,7 @@ class CompletionResponse(OpenAIBaseModel):
         default=None, description="ECTransfer parameters."
     )
     metrics: PerRequestMetrics | None = None
+    metadata: FinishedStatsMetadata | None = None
 
 
 class CompletionResponseStreamChoice(OpenAIBaseModel):
@@ -727,3 +729,4 @@ class CompletionStreamResponse(OpenAIBaseModel):
     # without the per-chunk serialization overhead.
     system_fingerprint: str | None = None
     metrics: PerRequestMetrics | None = None
+    metadata: FinishedStatsMetadata | None = None

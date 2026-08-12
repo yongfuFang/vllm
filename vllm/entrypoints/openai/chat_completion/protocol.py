@@ -22,6 +22,7 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     AnyResponseFormat,
     DeltaMessage,
+    FinishedStatsMetadata,
     FunctionCall,
     FunctionDefinition,
     MMPayload,
@@ -154,6 +155,7 @@ class ChatCompletionResponse(OpenAIBaseModel):
         default=None, description="ECTransfer parameters."
     )
     metrics: PerRequestMetrics | None = None
+    metadata: FinishedStatsMetadata | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
@@ -195,6 +197,7 @@ class ChatCompletionStreamResponse(OpenAIBaseModel):
     # ``return_prompt_text=True`` on the request); only sent on the first chunk.
     prompt_text: str | None = None
     metrics: PerRequestMetrics | None = None
+    metadata: FinishedStatsMetadata | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):

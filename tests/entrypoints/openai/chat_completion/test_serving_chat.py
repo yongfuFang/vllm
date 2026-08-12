@@ -60,10 +60,12 @@ from vllm.v1.metrics.stats import RequestStateStats
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
 GPT_OSS_SPECULATOR_NAME = "RedHatAI/gpt-oss-20b-speculator.eagle3"
 _PER_REQUEST_STATS = RequestStateStats(
+    arrival_time=0.5,
     queued_ts=1.0,
     scheduled_ts=1.5,
     first_token_ts=2.0,
     last_token_ts=3.0,
+    finished_ts=3.5,
     num_generation_tokens=2,
 )
 
@@ -139,8 +141,10 @@ def gptoss_speculative_server(default_server_args: list[str]):
     )
     server_args = default_server_args + [
         "--speculative-config",
-        f'{{"model": "{GPT_OSS_SPECULATOR_NAME}", '
-        f'"method": "eagle3", "num_speculative_tokens": 3}}',
+        (
+            f'{{"model": "{GPT_OSS_SPECULATOR_NAME}", '
+            f'"method": "eagle3", "num_speculative_tokens": 3}}'
+        ),
         f"--attention-backend={attention_backend}",
     ]
     # gpt-oss requires AITER unified attention on ROCm
@@ -645,7 +649,7 @@ def _build_minimal_metrics_serving_chat(
     serving.parser_cls = None
     serving.enable_auto_tools = False
     serving._include_reasoning_tokens_details = False
-    serving.enable_prompt_tokens_details = False
+    serving.enable_prompt_tokens_details = True
     serving.enable_log_outputs = False
     serving.enable_log_deltas = False
     serving.enable_force_include_usage = enable_force_include_usage
@@ -676,6 +680,9 @@ def _make_metrics_request_output(
         ],
         finished=True,
         metrics=metrics,
+        num_cached_tokens=3,
+        num_local_cached_tokens=1,
+        num_external_cached_tokens=2,
     )
 
 
@@ -767,6 +774,41 @@ async def test_chat_per_request_metrics_follow_server_flag():
     )
     assert enabled_response.metrics is not None
     assert enabled_response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+async def test_chat_aigw_metadata_contract_is_independent_of_upstream_metrics_flag():
+    serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
+    response = await serving.chat_completion_full_generator(
+        ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "Test prompt"}],
+            max_tokens=10,
+            stream=False,
+        ),
+        _single_request_output(_make_metrics_request_output()),
+        "chatcmpl-test-id",
+        "test-model",
+        conversation=[{"role": "user", "content": "Test"}],
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+    )
+
+    assert response.metrics is None
+    assert response.metadata is not None
+    assert response.metadata.model_dump() == {
+        "e2e_latency": pytest.approx(3000.0),
+        "ttft_latency": pytest.approx(500.0),
+        "queue_latency": pytest.approx(500.0),
+    }
+    assert response.usage.prompt_tokens_details is not None
+    assert response.usage.prompt_tokens_details.model_dump(exclude_none=True) == {
+        "cached_tokens": 3,
+        "l1_cached_tokens": 1,
+        "l2_cached_tokens": 2,
+    }
 
 
 @pytest.mark.asyncio
@@ -1283,6 +1325,36 @@ async def test_streaming_logprobs_kept_when_parser_suppresses_delta(
     assert streamed_tokens == expected_tokens
 
 
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+async def test_chat_aigw_metadata_rides_on_final_usage_chunk():
+    serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
+    chunks = await _collect_metrics_stream_chunks(
+        serving,
+        ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "Test prompt"}],
+            max_tokens=10,
+            stream=True,
+            stream_options={"include_usage": True},
+        ),
+    )
+
+    usage_chunks = [chunk for chunk in chunks if chunk.get("usage")]
+    assert len(usage_chunks) == 1
+    assert usage_chunks[0]["metadata"] == {
+        "e2e_latency": pytest.approx(3000.0),
+        "ttft_latency": pytest.approx(500.0),
+        "queue_latency": pytest.approx(500.0),
+    }
+    assert usage_chunks[0]["usage"]["prompt_tokens_details"] == {
+        "cached_tokens": 3,
+        "l1_cached_tokens": 1,
+        "l2_cached_tokens": 2,
+    }
+
+
 @dataclass
 class MockEngine:
     model_config: MockModelConfig = field(default_factory=MockModelConfig)
@@ -1318,6 +1390,8 @@ def test_async_serving_chat_init():
     assert serving_completion._include_reasoning_tokens_details is False
 
 
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
 def test_mm_prompt_tokens_details():
     # Text-only input has no multimodal placeholders.
     assert _get_mm_token_counts({"type": "tokens"}) == {}
@@ -1354,6 +1428,19 @@ def test_mm_prompt_tokens_details():
     assert details.cached_tokens == 3
     assert details.created_cache_tokens == 0
     assert details.multimodal_tokens == {"image": 600, "video": 1200}
+
+    # AIGW compatibility fields keep local and external cache hits separate.
+    details = _make_prompt_tokens_details(
+        True,
+        3,
+        0,
+        None,
+        num_local_cached_tokens=1,
+        num_external_cached_tokens=2,
+    )
+    assert details.cached_tokens == 3
+    assert details.l1_cached_tokens == 1
+    assert details.l2_cached_tokens == 2
 
 
 def test_completion_tokens_details():

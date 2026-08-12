@@ -59,5 +59,23 @@ async def show_server_info(
     return JSONResponse(content=server_info)
 
 
+@router.get("/simple_server_info")
+async def show_simple_server_info(raw_request: Request):
+    vllm_config: VllmConfig = raw_request.app.state.vllm_config
+    simple_server_info = {
+        "dp_size": vllm_config.parallel_config.data_parallel_size,
+        "max_running_requests": vllm_config.scheduler_config.max_num_seqs,
+        "page_size": vllm_config.cache_config.block_size,
+        "max_total_tokens": vllm_config.cache_config.kv_cache_size_tokens,
+        "graph_batch_sizes": (
+            []
+            if vllm_config.model_config.enforce_eager
+            else vllm_config.compilation_config.cudagraph_capture_sizes
+        ),
+        "chunked_prefill_size": vllm_config.scheduler_config.max_num_batched_tokens,
+    }
+    return JSONResponse(content=simple_server_info)
+
+
 def attach_router(app: FastAPI):
     app.include_router(router)

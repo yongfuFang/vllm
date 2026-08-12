@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -8,7 +10,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from vllm.config.multimodal import MultiModalConfig
-from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+from vllm.entrypoints.generate.base.protocol import (
+    FinishedStatsMetadata,
+    RequestResponseMetadata,
+)
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -31,16 +36,31 @@ DEEPSEEK_V4_FIM_BEGIN = "<｜fim▁begin｜>"
 DEEPSEEK_V4_FIM_HOLE = "<｜fim▁hole｜>"
 DEEPSEEK_V4_FIM_END = "<｜fim▁end｜>"
 _PER_REQUEST_STATS = RequestStateStats(
+    arrival_time=0.5,
     queued_ts=1.0,
     scheduled_ts=1.5,
     first_token_ts=2.0,
     last_token_ts=3.0,
+    finished_ts=3.5,
     num_generation_tokens=2,
 )
 BASE_MODEL_PATHS = [
     BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME),
     BaseModelPath(name=MODEL_NAME_SHORT, model_path=MODEL_NAME_SHORT),
 ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_aigw_metadata_falls_back_to_zero_before_finish_stats_are_available():
+    metadata = FinishedStatsMetadata.from_request_metrics(RequestStateStats())
+
+    assert metadata is not None
+    assert metadata.model_dump() == {
+        "e2e_latency": 0.0,
+        "ttft_latency": 0.0,
+        "queue_latency": 0.0,
+    }
 
 
 @dataclass
@@ -114,7 +134,8 @@ def _build_minimal_metrics_serving_completion(
     enable_per_request_metrics: bool,
 ) -> OpenAIServingCompletion:
     serving = OpenAIServingCompletion.__new__(OpenAIServingCompletion)
-    serving.enable_prompt_tokens_details = False
+    serving.enable_prompt_tokens_details = True
+    serving.enable_force_include_usage = False
     serving.system_fingerprint = None
     serving.enable_per_request_metrics = enable_per_request_metrics
     return serving
@@ -140,7 +161,46 @@ def _make_metrics_request_output(
         ],
         finished=True,
         metrics=metrics,
+        num_cached_tokens=3,
+        num_local_cached_tokens=1,
+        num_external_cached_tokens=2,
     )
+
+
+async def _single_completion_request_output(
+    request_output: RequestOutput,
+) -> AsyncIterator[tuple[int, RequestOutput]]:
+    yield 0, request_output
+
+
+async def _collect_completion_stream_chunks(
+    serving: OpenAIServingCompletion,
+) -> list[dict[str, Any]]:
+    chunks: list[dict[str, Any]] = []
+    async for line in serving.completion_stream_generator(
+        CompletionRequest(
+            model=MODEL_NAME,
+            prompt="Test prompt",
+            max_tokens=10,
+            stream=True,
+            stream_options={"include_usage": True},
+        ),
+        [{"type": "tokens", "prompt_token_ids": [1, 2, 3]}],
+        _single_completion_request_output(_make_metrics_request_output()),
+        "cmpl-test-id",
+        0,
+        MODEL_NAME,
+        1,
+        None,
+        RequestResponseMetadata(request_id="cmpl-test-id"),
+    ):
+        line = line.strip()
+        if not line.startswith("data: "):
+            continue
+        payload = line[len("data: ") :]
+        if payload != "[DONE]":
+            chunks.append(json.loads(payload))
+    return chunks
 
 
 def _build_renderer(model_config: MockModelConfig):
@@ -182,6 +242,60 @@ def test_completion_per_request_metrics_follow_server_flag():
     )
     assert enabled_response.metrics is not None
     assert enabled_response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_completion_aigw_metadata_contract_is_independent_of_upstream_metrics_flag():
+    serving = _build_minimal_metrics_serving_completion(
+        enable_per_request_metrics=False
+    )
+    response = serving.request_output_to_completion_response(
+        [_make_metrics_request_output()],
+        CompletionRequest(model=MODEL_NAME, prompt="Test prompt", max_tokens=10),
+        "cmpl-test-id",
+        0,
+        MODEL_NAME,
+        None,
+        RequestResponseMetadata(request_id="cmpl-test-id"),
+    )
+
+    assert response.metrics is None
+    assert response.metadata is not None
+    assert response.metadata.model_dump() == {
+        "e2e_latency": pytest.approx(3000.0),
+        "ttft_latency": pytest.approx(500.0),
+        "queue_latency": pytest.approx(500.0),
+    }
+    assert response.usage.prompt_tokens_details is not None
+    assert response.usage.prompt_tokens_details.model_dump(exclude_none=True) == {
+        "cached_tokens": 3,
+        "l1_cached_tokens": 1,
+        "l2_cached_tokens": 2,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+async def test_completion_aigw_metadata_rides_on_final_usage_chunk():
+    serving = _build_minimal_metrics_serving_completion(
+        enable_per_request_metrics=False
+    )
+    chunks = await _collect_completion_stream_chunks(serving)
+
+    usage_chunks = [chunk for chunk in chunks if chunk.get("usage")]
+    assert len(usage_chunks) == 1
+    assert usage_chunks[0]["metadata"] == {
+        "e2e_latency": pytest.approx(3000.0),
+        "ttft_latency": pytest.approx(500.0),
+        "queue_latency": pytest.approx(500.0),
+    }
+    assert usage_chunks[0]["usage"]["prompt_tokens_details"] == {
+        "cached_tokens": 3,
+        "l1_cached_tokens": 1,
+        "l2_cached_tokens": 2,
+    }
 
 
 def test_completion_per_request_metrics_suppressed_for_multiple_prompts():

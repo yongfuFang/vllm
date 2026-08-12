@@ -485,6 +485,8 @@ class RequestState:
             ec_transfer_params=ec_transfer_params,
             num_cached_tokens=self.num_cached_tokens,
             num_cache_creation_tokens=self.num_cache_creation_tokens,
+            num_local_cached_tokens=self.num_local_cached_tokens,
+            num_external_cached_tokens=self.num_external_cached_tokens,
             metrics=self.stats,
         )
 
@@ -828,6 +830,12 @@ class OutputProcessor:
                     req_state.num_cache_creation_tokens = (
                         engine_core_output.prefill_stats.num_cache_creation_tokens
                     )
+                    req_state.num_local_cached_tokens = (
+                        engine_core_output.prefill_stats.num_local_cached_tokens
+                    )
+                    req_state.num_external_cached_tokens = (
+                        engine_core_output.prefill_stats.num_external_cached_tokens
+                    )
                 if req_state.remote_prefill_cached_tokens is not None:
                     req_state.num_cached_tokens = req_state.remote_prefill_cached_tokens
                 req_state.is_prefilling = False
@@ -873,6 +881,13 @@ class OutputProcessor:
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
                 req_state.logprobs_processor.update_from_output(engine_core_output)
+
+            if (
+                finish_reason is not None
+                and iteration_stats is not None
+                and req_state.stats is not None
+            ):
+                req_state.stats.finished_ts = iteration_stats.iteration_timestamp
 
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(

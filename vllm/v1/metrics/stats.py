@@ -281,6 +281,9 @@ class RequestStateStats:
     first_token_ts: float = 0.0
     last_token_ts: float = 0.0
 
+    # This is the output processor finish timestamp (wall-clock)
+    finished_ts: float = 0.0
+
     # first token latency
     first_token_latency: float = 0.0
     output_token_queued_latency: float = 0.0

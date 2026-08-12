@@ -119,6 +119,8 @@ class ModelList(OpenAIBaseModel):
 
 
 class PromptTokenUsageInfo(OpenAIBaseModel):
+    l1_cached_tokens: int | None = None
+    l2_cached_tokens: int | None = None
     cached_tokens: int | None = None
     created_cache_tokens: int | None = None
     multimodal_tokens: dict[str, int] | None = None
