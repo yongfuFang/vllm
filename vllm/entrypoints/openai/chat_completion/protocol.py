@@ -155,6 +155,15 @@ class ChatCompletionResponse(OpenAIBaseModel):
     )
     metrics: PerRequestMetrics | None = None
 
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        for choice in data.get("choices", []):
+            message = choice.get("message")
+            if message is not None and "reasoning" in message:
+                message["reasoning_content"] = message.pop("reasoning")
+        return data
+
 
 class ChatCompletionResponseStreamChoice(OpenAIBaseModel):
     index: int
@@ -186,6 +195,15 @@ class ChatCompletionStreamResponse(OpenAIBaseModel):
     # ``return_prompt_text=True`` on the request); only sent on the first chunk.
     prompt_text: str | None = None
     metrics: PerRequestMetrics | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        for choice in data.get("choices", []):
+            delta = choice.get("delta")
+            if delta is not None and "reasoning" in delta:
+                delta["reasoning_content"] = delta.pop("reasoning")
+        return data
 
 
 class ChatCompletionToolsParam(OpenAIBaseModel):
