@@ -308,6 +308,15 @@ class OpenAIServingChat(GenerateBaseServing):
         # Record API server arrival and multimodal loading timing for tracing.
         api_server_arrival_time = time.time()
 
+        request_id = (
+            f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
+        )
+        request.request_id = request_id
+        self._log_arrival(request_id)
+        request_metadata = RequestResponseMetadata(request_id=request_id)
+        if raw_request:
+            raw_request.state.request_metadata = request_metadata
+
         # Streaming response
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
@@ -325,14 +334,6 @@ class OpenAIServingChat(GenerateBaseServing):
             return result
 
         conversation, engine_inputs = result
-
-        request_id = (
-            f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
-        )
-
-        request_metadata = RequestResponseMetadata(request_id=request_id)
-        if raw_request:
-            raw_request.state.request_metadata = request_metadata
 
         lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
 

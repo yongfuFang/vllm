@@ -128,6 +128,15 @@ class OpenAIServingCompletion(GenerateBaseServing):
         request: CompletionRequest,
         raw_request: Request | None = None,
     ) -> AsyncGenerator[str, None] | CompletionResponse | ErrorResponse:
+        request_id = f"cmpl-{self._base_request_id(raw_request, request.request_id)}"
+        request.request_id = request_id
+        self._log_arrival(request_id)
+        created_time = int(time.time())
+
+        request_metadata = RequestResponseMetadata(request_id=request_id)
+        if raw_request:
+            raw_request.state.request_metadata = request_metadata
+
         if request.stream and request.use_beam_search:
             return self.create_error_response(
                 "Streaming is not currently supported with beam search"
@@ -140,13 +149,6 @@ class OpenAIServingCompletion(GenerateBaseServing):
             return result
 
         engine_inputs = result
-
-        request_id = f"cmpl-{self._base_request_id(raw_request, request.request_id)}"
-        created_time = int(time.time())
-
-        request_metadata = RequestResponseMetadata(request_id=request_id)
-        if raw_request:
-            raw_request.state.request_metadata = request_metadata
 
         lora_request = self._maybe_get_adapters(request)
 
