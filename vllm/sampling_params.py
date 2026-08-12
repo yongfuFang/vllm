@@ -137,6 +137,12 @@ class StructuredOutputsParams:
                 f"but none are specified: {self.__dict__}"
             )
 
+        # An empty JSON Schema accepts every JSON value, including numbers.
+        # API clients commonly use an empty dict to request a JSON object, so
+        # constrain that specific input to an otherwise unrestricted object.
+        if isinstance(self.json, dict) and not self.json:
+            self.json = {"type": "object", "properties": {}}
+
     def all_constraints_none(self) -> bool:
         """Returns True if all structured-output constraint fields are None."""
         return all(
