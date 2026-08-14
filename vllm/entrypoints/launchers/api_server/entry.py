@@ -168,7 +168,11 @@ async def run_server(args, **uvicorn_kwargs) -> None:
 
     # Interrupt initialization if SIGTERM arrives before uvicorn installs its
     # own signal handlers. Once uvicorn is running it replaces this.
-    def _interrupt_init(*_) -> None:
+    def _interrupt_init(signum, _frame) -> None:
+        logger.info(
+            "Received signal %s while initializing API server.",
+            signal.Signals(signum).name,
+        )
         raise KeyboardInterrupt("terminated")
 
     signal.signal(signal.SIGTERM, _interrupt_init)

@@ -207,7 +207,9 @@ def run_headless(args: argparse.Namespace):
     # Catch SIGTERM and SIGINT to allow graceful shutdown.
     def signal_handler(signum, frame):
         nonlocal shutdown_requested
-        logger.debug("Received %d signal.", signum)
+        logger.info(
+            "Received signal %s in headless server.", signal.Signals(signum).name
+        )
         if not shutdown_requested:
             shutdown_requested = True
             raise SystemExit
@@ -287,7 +289,9 @@ def run_multi_api_server(args: argparse.Namespace):
     # Catch SIGTERM and SIGINT to allow graceful shutdown.
     def signal_handler(signum, frame):
         nonlocal shutdown_requested
-        logger.debug("Received %d signal.", signum)
+        logger.info(
+            "Received signal %s in multi api server.", signal.Signals(signum).name
+        )
         if not shutdown_requested:
             shutdown_requested = True
             raise SystemExit

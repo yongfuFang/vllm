@@ -656,6 +656,10 @@ def shutdown(procs: list[BaseProcess], timeout: float | None = None) -> None:
             pid,
         )
         kill_process_tree(pid)
+    remaining_pids = {pid for pid, _ in remaining_procs}
+    for proc in procs:
+        if proc.pid in remaining_pids:
+            proc.join(timeout=1)
 
     logger.debug_once("[shutdown] Process manager: complete")
 
