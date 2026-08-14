@@ -28,6 +28,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.renderers import TokenizeParams
+from vllm.renderers.chat_utils import ChatCompletionContentPartParam
 from vllm.sampling_params import (
     BeamSearchParams,
     RepetitionDetectionParams,
@@ -280,6 +281,14 @@ class CompletionRequest(OpenAIBaseModel):
             "server's `--stream-interval` for this request. Values below the "
             "server setting are clamped up to it. The first and last chunks "
             "are always sent immediately. Ignored for non-streaming requests."
+        ),
+    )
+
+    multi_modal_data: list[ChatCompletionContentPartParam] | None = Field(
+        default=None,
+        description=(
+            "List of multimodal content items to include with the prompt. "
+            "Each item can be an image, audio, or video."
         ),
     )
 
