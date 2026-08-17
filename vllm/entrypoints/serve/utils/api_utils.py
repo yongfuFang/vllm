@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask, BackgroundTasks
 
 from vllm import envs
+from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
@@ -237,6 +238,9 @@ def get_max_tokens(
     default_sampling_params: dict,
     override_max_tokens: int | None = None,
     truncate_prompt_tokens: int | None = None,
+    max_tokens_param: str | None = None,
+    request_id: str | None = None,
+    vllm_config: VllmConfig | None = None,
 ) -> int:
     if truncate_prompt_tokens is not None:
         limit = truncate_prompt_tokens
@@ -249,6 +253,15 @@ def get_max_tokens(
             f"Input length ({input_length}) exceeds model's maximum "
             f"context length ({max_model_len})."
         )
+    kv_transfer_config = (
+        vllm_config.kv_transfer_config if vllm_config is not None else None
+    )
+    if (
+        kv_transfer_config is not None
+        and kv_transfer_config.is_kv_producer
+        and not kv_transfer_config.is_kv_consumer
+    ):
+        return 1
     model_max_tokens = max_model_len - input_length
     platform_max_tokens = current_platform.get_max_output_tokens(input_length)
     fallback_max_tokens = (
@@ -256,8 +269,7 @@ def get_max_tokens(
         if max_tokens is not None
         else default_sampling_params.get("max_tokens")
     )
-
-    return min(
+    final_max_tokens = min(
         val
         for val in (
             model_max_tokens,
@@ -267,6 +279,26 @@ def get_max_tokens(
         )
         if val is not None
     )
+
+    if (
+        max_tokens_param is not None
+        and max_tokens is not None
+        and max_tokens > model_max_tokens
+    ):
+        logger.warning(
+            "Request %s requested %s=%d with %d prompt tokens, exceeding "
+            "the model's maximum context length of %d tokens. Reducing %s "
+            "to %d.",
+            request_id,
+            max_tokens_param,
+            max_tokens,
+            input_length,
+            max_model_len,
+            max_tokens_param,
+            final_max_tokens,
+        )
+
+    return final_max_tokens
 
 
 def get_non_default_args(args: Namespace | EngineArgs) -> dict[str, Any]:

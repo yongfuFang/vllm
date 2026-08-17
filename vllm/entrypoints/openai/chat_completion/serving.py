@@ -365,6 +365,17 @@ class OpenAIServingChat(GenerateBaseServing):
                 self.default_sampling_params,
                 self.override_max_tokens,
                 truncate_prompt_tokens=request.truncate_prompt_tokens,
+                max_tokens_param=(
+                    "max_completion_tokens"
+                    if request.max_completion_tokens is not None
+                    else "max_tokens"
+                ),
+                request_id=sub_request_id,
+                vllm_config=(
+                    getattr(raw_request.app.state, "vllm_config", None)
+                    if raw_request
+                    else None
+                ),
             )
 
             sampling_params: SamplingParams | BeamSearchParams

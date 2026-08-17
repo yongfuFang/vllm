@@ -166,6 +166,13 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 self.default_sampling_params,
                 self.override_max_tokens,
                 truncate_prompt_tokens=request.truncate_prompt_tokens,
+                max_tokens_param="max_tokens",
+                request_id=request_id,
+                vllm_config=(
+                    getattr(raw_request.app.state, "vllm_config", None)
+                    if raw_request
+                    else None
+                ),
             )
 
             sampling_params: SamplingParams | BeamSearchParams

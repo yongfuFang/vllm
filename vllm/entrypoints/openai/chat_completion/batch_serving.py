@@ -152,6 +152,17 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 self._extract_prompt_len(engine_prompt),
                 self.default_sampling_params,
                 self.override_max_tokens,
+                max_tokens_param=(
+                    "max_completion_tokens"
+                    if request.max_completion_tokens is not None
+                    else "max_tokens"
+                ),
+                request_id=sub_request_id,
+                vllm_config=(
+                    getattr(raw_request.app.state, "vllm_config", None)
+                    if raw_request
+                    else None
+                ),
             )
             single_request = single_requests[i]
             sampling_params = single_request.to_sampling_params(
