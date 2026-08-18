@@ -29,7 +29,7 @@ from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
-from vllm.utils.async_utils import in_loop
+from vllm.utils.async_utils import cancel_task_threadsafe, in_loop
 from vllm.utils.network_utils import (
     close_sockets,
     get_open_zmq_inproc_path,
@@ -52,6 +52,7 @@ from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
+from vllm.v1.engine.util_remapper import RequestEngineMapper
 from vllm.v1.engine.utils import (
     CoreEngineActorManager,
     CoreEngineProcManager,
@@ -500,6 +501,7 @@ class BackgroundResources:
     stats_update_socket: zmq.asyncio.Socket | None = None
     output_queue_task: asyncio.Task | None = None
     stats_update_task: asyncio.Task | None = None
+    request_mapping_cleanup_task: asyncio.Task[None] | None = None
     shutdown_path: str | None = None
 
     # Set if any of the engines are dead. Here so that the output
@@ -510,6 +512,8 @@ class BackgroundResources:
         """Clean up background resources."""
         logger.debug_once("[shutdown] MPClient: background resource cleanup start")
         self.engine_dead = True
+        if self.request_mapping_cleanup_task is not None:
+            cancel_task_threadsafe(self.request_mapping_cleanup_task)
         if self.engine_manager is not None:
             self.engine_manager.shutdown(
                 timeout=envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
@@ -1622,6 +1626,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
 
+        self.re_mapper = RequestEngineMapper(ttl_minutes=60, cleanup_interval=60)
         super().__init__(
             vllm_config,
             executor_class,
@@ -1638,6 +1643,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self.eng_start_index = (
             len(self.core_engines) * self.client_index
         ) // client_count
+
+    async def add_request_async(self, request: EngineCoreRequest) -> None:
+        self.resources.request_mapping_cleanup_task = (
+            await self.re_mapper.start_cleanup_task()
+        )
+        await super().add_request_async(request)
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
         if (engine := self.reqs_in_flight.get(request.request_id)) is not None:
@@ -1694,6 +1705,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine
         self.engine_inflight[chosen_engine] += 1
+        self.re_mapper.add_mapping(request.request_id, chosen_engine)
         return chosen_engine
 
     async def call_utility_async(self, method: str, *args) -> Any:
@@ -1761,16 +1773,23 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         if len(request_ids) == 1:
             # Fast-path common case.
-            if engine := self.reqs_in_flight.get(request_ids[0]):
+            if (engine := self.reqs_in_flight.get(request_ids[0])) or (
+                engine := self.re_mapper.get_engine(request_ids[0])
+            ):
                 await self._abort_requests(request_ids, engine)
+                self.re_mapper.remove_mapping(request_ids[0])
             return
 
         by_engine = defaultdict[EngineIdentity, list[str]](list)
         for req_id in request_ids:
-            if engine := self.reqs_in_flight.get(req_id):
+            if (engine := self.reqs_in_flight.get(req_id)) or (
+                engine := self.re_mapper.get_engine(req_id)
+            ):
                 by_engine[engine].append(req_id)
         for engine, req_ids in by_engine.items():
             await self._abort_requests(req_ids, engine)
+            for req_id in req_ids:
+                self.re_mapper.remove_mapping(req_id)
 
     async def _abort_requests(
         self, request_ids: list[str], engine: EngineIdentity

@@ -652,6 +652,11 @@ class OutputProcessor:
             elif internal_ids := self.external_req_ids.pop(request_id, []):
                 # External ID - abort all requests in the external->internal mapping
                 internal_req_ids.extend(internal_ids)
+            else:
+                # Not in mapping (already finished/cleaned up, e.g. delay_free
+                # residual still held in scheduler). Pass the id through so engine
+                # core's finish_requests can free it.
+                internal_req_ids.append(request_id)
 
         request_ids_to_abort = []
         for request_id in internal_req_ids:
@@ -694,6 +699,10 @@ class OutputProcessor:
                     )
                     request_ids_to_abort.extend(child_reqs)
                 self.parent_requests.pop(request_id, None)
+            else:
+                # Already finished/cleaned up (e.g. delay_free residual in
+                # scheduler). Pass through so engine core finish_requests frees it.
+                request_ids_to_abort.append(request_id)
         self._update_admission_stats()
         return request_ids_to_abort
 

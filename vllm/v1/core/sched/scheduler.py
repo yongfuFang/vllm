@@ -2719,6 +2719,14 @@ class Scheduler(SchedulerInterface):
 
         """
         assert RequestStatus.is_finished(finished_status)
+        kv_config = self.vllm_config.kv_transfer_config
+        force_free_finished = (
+            request_ids is not None
+            and finished_status == RequestStatus.FINISHED_ABORTED
+            and kv_config is not None
+            and kv_config.is_kv_producer
+            and not kv_config.is_kv_consumer
+        )
         if isinstance(request_ids, str):
             request_ids = (request_ids,)
         elif request_ids is not None:
@@ -2729,12 +2737,17 @@ class Scheduler(SchedulerInterface):
         running_requests_to_remove = set()
         waiting_requests_to_remove = []
         valid_requests = []
+        force_free_requests: list[Request] = []
 
         # First pass: collect requests to remove from queues
         for req_id in request_ids:
             request = self.requests.get(req_id)
-            if request is None or request.is_finished():
+            if request is None:
                 # Invalid request ID.
+                continue
+            if request.is_finished():
+                if force_free_finished:
+                    force_free_requests.append(request)
                 continue
 
             valid_requests.append(request)
@@ -2744,6 +2757,11 @@ class Scheduler(SchedulerInterface):
                 if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
                     self.num_waiting_for_streaming_input -= 1
                 waiting_requests_to_remove.append(request)
+
+        # Do not mutate the request map while collecting requests to free.
+        for request in force_free_requests:
+            logger.info("ABORT_FORCE_FREE: releasing KV for %s", request.request_id)
+            self._free_blocks(request)
 
         # Remove all requests from queues at once for better efficiency
         if running_requests_to_remove:
@@ -3278,7 +3296,10 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
+            assert req_id in self.requests, (
+                f"kv_xfer finished_recving for req {req_id} "
+                "not in self.requests (aborted?)"
+            )
             req = self.requests[req_id]
             # Record event for tracing
             if self.log_stats:
@@ -3291,7 +3312,13 @@ class Scheduler(SchedulerInterface):
                 self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
+            if req_id not in self.requests:
+                logger.warning(
+                    "kv_xfer finished_sending for req %s "
+                    "not in self.requests (aborted?), skip",
+                    req_id,
+                )
+                continue
             # Record event for tracing
             if self.log_stats:
                 self.requests[req_id].record_event(

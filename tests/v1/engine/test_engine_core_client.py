@@ -207,7 +207,10 @@ def _make_pooling_request(
 
 
 def _make_dplb_client(num_engines: int = 3, client_count: int = 1) -> DPLBAsyncMPClient:
+    from vllm.v1.engine.util_remapper import RequestEngineMapper
+
     client = object.__new__(DPLBAsyncMPClient)
+    client.re_mapper = RequestEngineMapper()
     client.client_count = client_count
     client.reqs_in_flight = {}
     client.engine_inflight = Counter()
