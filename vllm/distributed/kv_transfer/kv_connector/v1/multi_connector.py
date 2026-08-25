@@ -712,27 +712,28 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         metric_types: dict[type["PromMetric"], type["PromMetricT"]],
         labelnames: list[str],
         per_engine_labelvalues: dict[int, list[object]],
-    ) -> KVConnectorPromMetrics:
-        prom_metrics: dict[str, KVConnectorPromMetrics] = {}
-        seen_classes: set[type] = set()
-        for connector_cls, temp_config in cls._get_connector_classes_and_configs(
-            vllm_config
-        ):
-            if connector_cls in seen_classes:
-                continue
-            seen_classes.add(connector_cls)
-            connector_prom = connector_cls.build_prom_metrics(
-                temp_config, metric_types, labelnames, per_engine_labelvalues
-            )
-            if connector_prom is not None:
-                prom_metrics[connector_cls.__name__] = connector_prom
-        return MultiKVConnectorPromMetrics(
-            vllm_config,
-            metric_types,
-            labelnames,
-            per_engine_labelvalues,
-            prom_metrics,
-        )
+    ) -> "KVConnectorPromMetrics | None":
+        return None
+        # prom_metrics: dict[str, KVConnectorPromMetrics] = {}
+        # seen_classes: set[type] = set()
+        # for connector_cls, temp_config in cls._get_connector_classes_and_configs(
+        #     vllm_config
+        # ):
+        #     if connector_cls in seen_classes:
+        #         continue
+        #     seen_classes.add(connector_cls)
+        #     connector_prom = connector_cls.build_prom_metrics(
+        #         temp_config, metric_types, labelnames, per_engine_labelvalues
+        #     )
+        #     if connector_prom is not None:
+        #         prom_metrics[connector_cls.__name__] = connector_prom
+        # return MultiKVConnectorPromMetrics(
+        #     vllm_config,
+        #     metric_types,
+        #     labelnames,
+        #     per_engine_labelvalues,
+        #     prom_metrics,
+        # )
 
     def reset_cache(self) -> bool:
         results = [c.reset_cache() is not False for c in self._connectors]
