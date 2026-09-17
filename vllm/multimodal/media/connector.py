@@ -6,6 +6,8 @@ import atexit
 import contextlib
 import hashlib
 import os
+import socket
+import ssl
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -55,59 +57,14 @@ MODALITY_IO_MAP: dict[str, type[MediaIO]] = {
 }
 
 
-def _wrap_media_fetch_error(
-    url: str, exc: Exception
-) -> VLLMUnprocessableEntityError | Exception:
-    """Convert media fetch exceptions to VLLMUnprocessableEntityError.
+def _wrap_media_fetch_error(url: str, exc: Exception) -> Exception:
+    """Classify media download failures after connection retries finish.
 
-    This handles HTTP errors that indicate the media resource is invalid
-    (4xx responses except 408/429, malformed URLs) and converts them to a
-    422 Unprocessable Entity error instead of 500.
-
-    Transient errors (5xx, 408, 429, DNS failures, connection errors,
-    timeouts) are returned as-is to allow retry logic to handle them
-    appropriately.
-
-    Returns:
-        VLLMUnprocessableEntityError for permanent client errors (4xx except
-            408/429, invalid URL)
-        Original exception for transient errors (5xx, 408, 429, network blips)
-            or other exceptions
-
+    Network failures and ValueError return 422, including invalid redirects.
+    Unclassified internal exceptions propagate unchanged.
     """
-    if isinstance(exc, VLLMValidationError):
+    if isinstance(exc, (VLLMValidationError, VLLMUnprocessableEntityError)):
         return exc
-
-    if isinstance(exc, aiohttp.ClientResponseError):
-        if exc.status in (408, 429):
-            return exc
-        if exc.status < 500:
-            return VLLMUnprocessableEntityError(
-                f"Failed to fetch media from URL: HTTP {exc.status} error",
-                parameter="image_url",
-                value=url,
-            )
-        return exc
-
-    if isinstance(exc, requests.exceptions.HTTPError):
-        if exc.response is not None:
-            status_code = exc.response.status_code
-            if status_code in (408, 429):
-                return exc
-            if status_code < 500:
-                return VLLMUnprocessableEntityError(
-                    f"Failed to fetch media from URL: HTTP {status_code} error",
-                    parameter="image_url",
-                    value=url,
-                )
-        return exc
-
-    if isinstance(exc, requests.exceptions.InvalidURL):
-        return VLLMUnprocessableEntityError(
-            "Failed to fetch media from URL: Invalid URL format",
-            parameter="image_url",
-            value=url,
-        )
 
     if isinstance(exc, MediaDownloadSizeExceededError):
         return VLLMUnprocessableEntityError(
@@ -116,13 +73,38 @@ def _wrap_media_fetch_error(
             value=url,
         )
 
-    if isinstance(exc, ValueError):
-        return VLLMUnprocessableEntityError(
-            "Failed to fetch media from URL: Invalid URL",
-            parameter="image_url",
-            value=url,
-        )
-    return exc
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.Timeout,
+            asyncio.TimeoutError,
+            TimeoutError,
+        ),
+    ):
+        message_suffix = "Timeout error"
+    elif isinstance(exc, aiohttp.ClientResponseError) and exc.status:
+        message_suffix = f"HTTP {exc.status} error"
+    elif isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        message_suffix = f"HTTP {exc.response.status_code} error"
+    elif isinstance(exc, (aiohttp.InvalidURL, requests.exceptions.InvalidURL)):
+        message_suffix = f"Invalid URL format: {exc}"
+    elif isinstance(
+        exc,
+        (
+            aiohttp.ClientError,
+            requests.exceptions.RequestException,
+            socket.gaierror,
+            ssl.SSLError,
+            ConnectionError,
+            ValueError,
+        ),
+    ):
+        message_suffix = f"{type(exc).__name__}: {exc}"
+    else:
+        return exc
+
+    message = "Failed to fetch media from URL: " + message_suffix
+    return VLLMUnprocessableEntityError(message, value=url)
 
 
 def merge_media_io_kwargs(
@@ -394,7 +376,7 @@ class MediaConnector:
                 )
             except Exception as e:
                 wrapped = _wrap_media_fetch_error(url, e)
-                if isinstance(wrapped, VLLMUnprocessableEntityError):
+                if wrapped is not e:
                     raise wrapped from e
                 raise
 
@@ -447,7 +429,7 @@ class MediaConnector:
                 )
             except Exception as e:
                 wrapped = _wrap_media_fetch_error(url, e)
-                if isinstance(wrapped, VLLMUnprocessableEntityError):
+                if wrapped is not e:
                     raise wrapped from e
                 raise
 
