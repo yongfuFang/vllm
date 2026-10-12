@@ -1925,6 +1925,13 @@ def _parse_chat_message_content_part(
         return part
     # Handle structured dictionary parts
     part_type, content = _parse_chat_message_content_mm_part(part)
+    if part_type in ("image_url", "audio_url", "video_url") and content == "":
+        raise VLLMValidationError(
+            f"{part_type} must contain a non-empty URL.",
+            parameter=part_type,
+            value=content,
+        )
+
     # if part_type is text/refusal/image_url/audio_url/video_url/input_audio but
     # content is None, log a warning and skip
     if part_type in PART_TYPES_TO_SKIP_NONE_CONTENT and content is None:

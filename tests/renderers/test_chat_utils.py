@@ -14,6 +14,7 @@ from vllm.assets.audio import AudioAsset
 from vllm.assets.image import ImageAsset
 from vllm.assets.video import VideoAsset
 from vllm.config import ModelConfig
+from vllm.entrypoints.serve import create_error_response
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.multimodal.utils import (
@@ -27,6 +28,7 @@ from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
     _load_embeds_dict,
+    _parse_chat_message_content_part,
     _parse_metadata_array,
     _postprocess_messages,
     parse_chat_messages,
@@ -79,6 +81,22 @@ async def test_json_metadata_bypasses_tensor_deserialization():
     fetch.assert_awaited_once_with("legacy-base64")
     assert result["image_embeds"] is tensor
     assert result["image_grid_thw"] == [1, 2, 2]
+
+
+@pytest.mark.parametrize("part_type", ["image_url", "audio_url", "video_url"])
+def test_empty_media_url_returns_bad_request(part_type):
+    part = {"type": part_type, part_type: {"url": ""}}
+
+    with pytest.raises(VLLMValidationError) as exc_info:
+        _parse_chat_message_content_part(
+            part, MagicMock(), wrap_dicts=False, interleave_strings=False
+        )
+
+    response = create_error_response(exc_info.value)
+    assert response.error.code == 400
+    assert response.error.param == part_type
+    assert exc_info.value.value == ""
+    assert "non-empty URL" in response.error.message
 
 
 @pytest.fixture(scope="function")
