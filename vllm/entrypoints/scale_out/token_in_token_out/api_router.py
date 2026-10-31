@@ -100,7 +100,7 @@ async def abort_requests(raw_request: Request):
 
 # Under the `/inference` prefix, so `--api-key` guards it.
 router.add_api_route("/inference/v1/abort_requests", abort_requests, methods=["POST"])
-# Unauthenticated legacy path, kept for existing `--tokens-only` deployments.
+# Legacy path, kept for existing `--tokens-only` deployments.
 abort_router.add_api_route("/abort_requests", abort_requests, methods=["POST"])
 
 

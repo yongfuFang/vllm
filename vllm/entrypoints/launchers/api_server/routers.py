@@ -64,6 +64,13 @@ def register_api_routers(
 
         register_scale_out_api_routers(app, supported_tasks)
 
+    if "generate" in supported_tasks:
+        from vllm.entrypoints.serve.abort.api_router import (
+            attach_router as attach_abort_router,
+        )
+
+        attach_abort_router(app)
+
     if "transcription" in supported_tasks or "realtime" in supported_tasks:
         from vllm.entrypoints.speech_to_text.factories import (
             register_speech_to_text_api_routers,
