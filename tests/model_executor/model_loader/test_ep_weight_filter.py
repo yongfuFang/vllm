@@ -15,8 +15,60 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
     should_skip_weight,
 )
 from vllm.model_executor.model_loader.weight_utils import (
+    multi_thread_safetensors_weights_iterator,
     safetensors_weights_iterator,
 )
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+def test_external_table_is_filtered_before_get_tensor(tmp_path, monkeypatch, threaded):
+    """An externally owned table must never be materialized by either loader."""
+    from safetensors.torch import save_file
+
+    from vllm.model_executor.model_loader import weight_utils
+
+    excluded = "layers.1.engram.embed.weight"
+    retained = "layers.0.norm.weight"
+    path = tmp_path / "mixed.safetensors"
+    save_file({excluded: torch.ones(8, 256), retained: torch.arange(4.0)}, path)
+    original = weight_utils.safe_open
+    materialized = []
+
+    class GuardedFile:
+        def __init__(self, *args, **kwargs):
+            self.context = original(*args, **kwargs)
+
+        def __enter__(self):
+            self.file = self.context.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.context.__exit__(*args)
+
+        def keys(self):
+            return self.file.keys()
+
+        def get_tensor(self, name):
+            assert name != excluded, "external table was materialized"
+            materialized.append(name)
+            return self.file.get_tensor(name)
+
+    monkeypatch.setattr(weight_utils, "safe_open", GuardedFile)
+    skip = lambda name: name == excluded
+    if threaded:
+        result = dict(
+            multi_thread_safetensors_weights_iterator(
+                [str(path)], False, skip_weight=skip
+            )
+        )
+    else:
+        result = dict(
+            safetensors_weights_iterator([str(path)], False, "lazy", skip_weight=skip)
+        )
+    assert materialized == [retained]
+    assert set(result) == {retained}
+    torch.testing.assert_close(result[retained], torch.arange(4.0))
+
 
 # ---------------------------------------------------------------------------
 # Unit tests for parse_expert_id

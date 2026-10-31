@@ -1082,6 +1082,7 @@ def safetensors_weights_iterator(
     safetensors_load_strategy: str | None = None,
     local_expert_ids: set[int] | None = None,
     *,
+    skip_weight: Callable[[str], bool] | None = None,
     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -1092,6 +1093,13 @@ def safetensors_weights_iterator(
     reduces storage I/O for MoE models under EP.
     """
     loading_desc = "Loading safetensors checkpoint shards"
+    if skip_weight is not None and safetensors_load_strategy not in (None, "lazy"):
+        raise ValueError(
+            "Checkpoint tensor filtering requires lazy safetensors loading"
+        )
+    if skip_weight is not None:
+        # Auto-prefetch reads entire shards, including externally owned tensors.
+        safetensors_load_strategy = "lazy"
     if safetensors_load_strategy == "eager":
         loading_desc += " (eager)"
 
@@ -1207,6 +1215,8 @@ def safetensors_weights_iterator(
         else:
             with safe_open(st_file, framework="pt") as f:
                 for name in f.keys():  # noqa: SIM118
+                    if skip_weight is not None and skip_weight(name):
+                        continue
                     if should_skip_weight(name, local_expert_ids):
                         continue
                     param = f.get_tensor(name)
@@ -1217,10 +1227,19 @@ def multi_thread_safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
     max_workers: int = 4,
+    *,
+    skip_weight: Callable[[str], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Multi-Thread iterate over the weights in the model safetensor files."""
 
     def _load_file(st_file: str):
+        if skip_weight is not None:
+            with safe_open(st_file, framework="pt", device="cpu") as file:
+                return {
+                    name: file.get_tensor(name)
+                    for name in file.keys()  # noqa: SIM118
+                    if not skip_weight(name)
+                }
         result = load_file(st_file, device="cpu")
         return result
 

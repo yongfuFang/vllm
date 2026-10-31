@@ -263,7 +263,7 @@ class DefaultModelLoader(BaseModelLoader):
         return hf_folder, hf_weights_files, use_safetensors, index_file
 
     def _get_weights_iterator(
-        self, source: Source
+        self, source: Source, skip_weight: Callable[[str], bool] | None = None
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -298,6 +298,19 @@ class DefaultModelLoader(BaseModelLoader):
             hf_weights_files = filter_safetensors_files_by_weight_name(
                 hf_weights_files, source.is_unused_weight
             )
+        if skip_weight is not None and (
+            not use_safetensors
+            or self.load_config.load_format in ("fastsafetensors", "instanttensor")
+            or self.load_config.safetensors_load_strategy not in (None, "lazy")
+        ):
+            raise ValueError(
+                "Checkpoint tensor filtering requires lazy safetensors loading"
+            )
+        source_filter = (
+            (lambda name: skip_weight(source.prefix + name))
+            if skip_weight is not None
+            else None
+        )
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -328,6 +341,7 @@ class DefaultModelLoader(BaseModelLoader):
                         max_workers=extra_config.get(
                             "num_threads", self.DEFAULT_NUM_THREADS
                         ),
+                        skip_weight=source_filter,
                     )
                 else:
                     weights_iterator = safetensors_weights_iterator(
@@ -335,6 +349,7 @@ class DefaultModelLoader(BaseModelLoader):
                         self.load_config.use_tqdm_on_load,
                         self.load_config.safetensors_load_strategy,
                         local_expert_ids=self.local_expert_ids,
+                        skip_weight=source_filter,
                         safetensors_prefetch_num_threads=(
                             self.load_config.safetensors_prefetch_num_threads
                         ),
@@ -377,14 +392,19 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights)
+        skip_weight = (
+            getattr(model, "is_unused_checkpoint_weight", None)
+            if getattr(model, "filter_unused_checkpoint_weights", False)
+            else None
+        )
+        yield from self._get_weights_iterator(primary_weights, skip_weight)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source],
             getattr(model, "secondary_weights", ()),
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, skip_weight)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
