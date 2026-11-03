@@ -1772,24 +1772,56 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             return
 
         if len(request_ids) == 1:
+            req_id = request_ids[0]
             # Fast-path common case.
-            if (engine := self.reqs_in_flight.get(request_ids[0])) or (
-                engine := self.re_mapper.get_engine(request_ids[0])
+            if (engine := self.reqs_in_flight.get(req_id)) or (
+                engine := self.re_mapper.get_engine(req_id)
             ):
                 await self._abort_requests(request_ids, engine)
-                self.re_mapper.remove_mapping(request_ids[0])
+                self.re_mapper.remove_mapping(req_id)
+            else:
+                # This process never dispatched the request. Several API
+                # server processes can share a single listening socket (e.g.
+                # api_server_count defaults to data_parallel_size in internal
+                # LB mode), and re_mapper / reqs_in_flight are per-process
+                # state, so an abort can land on a process that has no record
+                # of the request. All API servers talk to the same set of
+                # engine cores, so broadcast instead of dropping it: the
+                # engine owning the request releases it, the others ignore
+                # the unknown request id.
+                logger.warning(
+                    "Abort for request %s has no engine mapping in this "
+                    "process (in flight: %d); broadcasting to %d engines",
+                    req_id,
+                    len(self.reqs_in_flight),
+                    len(self.core_engines),
+                )
+                for engine in self.core_engines:
+                    await self._abort_requests(request_ids, engine)
             return
 
         by_engine = defaultdict[EngineIdentity, list[str]](list)
+        unmapped: list[str] = []
         for req_id in request_ids:
             if (engine := self.reqs_in_flight.get(req_id)) or (
                 engine := self.re_mapper.get_engine(req_id)
             ):
                 by_engine[engine].append(req_id)
+            else:
+                unmapped.append(req_id)
         for engine, req_ids in by_engine.items():
             await self._abort_requests(req_ids, engine)
             for req_id in req_ids:
                 self.re_mapper.remove_mapping(req_id)
+        if unmapped:
+            logger.warning(
+                "Abort for %d request(s) has no engine mapping in this "
+                "process; broadcasting to %d engines",
+                len(unmapped),
+                len(self.core_engines),
+            )
+            for engine in self.core_engines:
+                await self._abort_requests(unmapped, engine)
 
     async def _abort_requests(
         self, request_ids: list[str], engine: EngineIdentity
