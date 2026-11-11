@@ -13,6 +13,31 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.hashing import _xxhash
 
 
+def test_rolling_hash_repetition_detection_cli_defaults_and_enable():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    model_args = ["--model", "facebook/opt-125m", "--skip-tokenizer-init"]
+    args = EngineArgs.from_cli_args(parser.parse_args(model_args))
+    assert not args.enable_rolling_hash_repetition_detection
+    args = EngineArgs.from_cli_args(
+        parser.parse_args(model_args + ["--enable-rolling-hash-repetition-detection"])
+    )
+    config = args.create_engine_config().scheduler_config
+    assert config.enable_rolling_hash_repetition_detection
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--enable-repetition-detection"],
+        ["--repetition-detection-method", "rolling_hash"],
+    ],
+)
+def test_rolling_hash_cli_rejects_removed_options(options):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    with pytest.raises(SystemExit):
+        parser.parse_args(options)
+
+
 def test_prefix_caching_from_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args([])

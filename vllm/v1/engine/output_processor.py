@@ -532,6 +532,9 @@ class RequestState:
         if finished and self.routed_experts_chunks:
             routed_experts = np.concatenate(self.routed_experts_chunks, axis=0)
 
+        if finish_reason == FinishReason.REPETITION:
+            finish_reason = FinishReason.STOP
+
         return CompletionOutput(
             index=self.request_index,
             text=text,

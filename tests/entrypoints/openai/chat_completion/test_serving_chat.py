@@ -47,7 +47,7 @@ from vllm.inputs import TokensPrompt
 from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
-from vllm.parser import HarmonyParser
+from vllm.parser import HarmonyParser, ParserManager
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -720,6 +720,124 @@ async def _collect_metrics_stream_chunks(
         if payload != "[DONE]":
             chunks.append(json.loads(payload))
     return chunks
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+@pytest.mark.parametrize(
+    ("stream", "complete_arguments", "finish_reason", "stop_reason", "expected"),
+    [
+        (False, False, "stop", "repetition_detected", "stop"),
+        (False, False, "stop", 264, "stop"),
+        (False, False, "length", None, "length"),
+        (False, True, "stop", None, "tool_calls"),
+        (False, True, "length", None, "length"),
+        (True, True, "stop", None, "tool_calls"),
+        (True, True, "length", None, "length"),
+        (True, False, "length", None, "length"),
+    ],
+)
+async def test_tool_choice_preserves_length_and_requires_parsed_calls(
+    tool_choice: str,
+    stream: bool,
+    complete_arguments: bool,
+    finish_reason: str,
+    stop_reason: int | str | None,
+    expected: str,
+):
+    serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
+    serving.model_config = MockModelConfig()
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="hermes", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    serving.parser_cls = parser_cls
+    serving.enable_auto_tools = True
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Weather in Tokyo?"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        tool_choice=tool_choice,
+        stream=stream,
+    )
+    tokenizer = MagicMock()
+    parser = parser_cls(tokenizer, tools=request.tools)
+    parser.adjust_request(request)
+    request_output = _make_metrics_request_output()
+    output = request_output.outputs[0]
+    output.text = '<tool_call>{"name": "get_weather", "arguments": {"city": "Tokyo'
+    if complete_arguments:
+        output.text += '"}}</tool_call>'
+    output.finish_reason = finish_reason
+    output.stop_reason = stop_reason
+
+    if stream:
+        choices = []
+        async for line in serving.chat_completion_stream_generator(
+            request,
+            _single_request_output(request_output),
+            "chatcmpl-test-id",
+            "test-model",
+            conversation=[],
+            tokenizer=tokenizer,
+            request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+        ):
+            payload = line.removeprefix("data: ").strip()
+            if payload != "[DONE]":
+                choices.extend(json.loads(payload).get("choices", []))
+        terminal = [choice for choice in choices if choice.get("finish_reason")]
+        assert len(terminal) == 1
+        assert terminal[0]["finish_reason"] == expected
+        assert terminal[0].get("stop_reason") == stop_reason
+        calls = [
+            call for choice in choices for call in choice["delta"].get("tool_calls", [])
+        ]
+        assert any(
+            call.get("function", {}).get("name") == "get_weather" for call in calls
+        )
+        if complete_arguments:
+            arguments = "".join(
+                call.get("function", {}).get("arguments") or "" for call in calls
+            )
+            assert json.loads(arguments) == {"city": "Tokyo"}
+        return
+
+    response = await serving.chat_completion_full_generator(
+        request,
+        _single_request_output(request_output),
+        "chatcmpl-test-id",
+        "test-model",
+        conversation=[],
+        tokenizer=tokenizer,
+        parser=parser,
+        request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+    )
+    assert isinstance(response, ChatCompletionResponse)
+    choice = response.choices[0]
+    assert choice.finish_reason == expected
+    assert choice.stop_reason == stop_reason
+    if complete_arguments:
+        assert len(choice.message.tool_calls) == 1
+        assert choice.message.tool_calls[0].function.name == "get_weather"
+        assert json.loads(choice.message.tool_calls[0].function.arguments) == {
+            "city": "Tokyo"
+        }
+    else:
+        assert not choice.message.tool_calls
 
 
 def test_build_per_request_timing_metrics_valid_timestamps():

@@ -3,11 +3,13 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 
 from vllm import SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import RepetitionDetectionParams
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.v1.engine.input_processor import InputProcessor
 
@@ -280,3 +282,37 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     params = SamplingParams(extra_args=extra_args)
     assert params.extra_args["first"][0] is custom
     assert params.extra_args["first"] is params.extra_args["second"]
+
+
+def test_repetition_detection_preserves_positional_ngram_params():
+    params = RepetitionDetectionParams(4, 2, 3)
+    assert (params.max_pattern_size, params.min_pattern_size, params.min_count) == (
+        4,
+        2,
+        3,
+    )
+
+
+def test_ngram_sampling_params_clone_and_wire_round_trip():
+    params = SamplingParams(repetition_detection=RepetitionDetectionParams(4, 2, 3))
+    cloned = params.clone()
+    assert cloned.repetition_detection == params.repetition_detection
+    assert cloned.repetition_detection is not params.repetition_detection
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(params), type=SamplingParams
+    )
+    assert decoded.repetition_detection == params.repetition_detection
+
+
+def test_openai_protocols_preserve_ngram_params():
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+
+    config = dict(max_pattern_size=4, min_pattern_size=2, min_count=3)
+    for request in (
+        ChatCompletionRequest(model="test", messages=[], repetition_detection=config),
+        CompletionRequest(model="test", prompt="test", repetition_detection=config),
+    ):
+        assert (
+            request.model_dump(exclude_defaults=True)["repetition_detection"] == config
+        )

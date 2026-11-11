@@ -3,8 +3,12 @@
 import contextlib
 from collections.abc import Sequence
 
+from vllm.logger import init_logger
 from vllm.sampling_params import RepetitionDetectionParams
+from vllm.v1.core.rolling_hash import check_rolling_hash_repetition
 from vllm.v1.request import Request, RequestStatus
+
+logger = init_logger(__name__)
 
 
 def _has_repeating_pattern(
@@ -95,7 +99,11 @@ def remove_all(lst: list, items_to_remove: set) -> list:
     return [item for item in lst if item not in items_to_remove]
 
 
-def check_stop(request: Request, max_model_len: int) -> bool:
+def check_stop(
+    request: Request,
+    max_model_len: int,
+    enable_rolling_hash_repetition_detection: bool = False,
+) -> bool:
     assert not request.pooling_params
 
     sampling_params = request.sampling_params
@@ -126,13 +134,28 @@ def check_stop(request: Request, max_model_len: int) -> bool:
     if request.num_output_tokens < sampling_params.min_tokens:
         return False
 
-    repetition_detection = sampling_params.repetition_detection
-    if repetition_detection is not None and (
-        check_sequence_repetition(
-            request.output_token_ids,
-            repetition_detection,
+    has_repetition = False
+    if enable_rolling_hash_repetition_detection:
+        repetition_span_tokens = check_rolling_hash_repetition(request)
+        if repetition_span_tokens is not None:
+            has_repetition = True
+            logger.info(
+                "Repetition loop detected: request_id=%s output_tokens=%d "
+                "repetition_span_tokens=%d",
+                request.request_id,
+                request.num_output_tokens,
+                repetition_span_tokens,
+            )
+    else:
+        repetition_detection = sampling_params.repetition_detection
+        has_repetition = repetition_detection is not None and (
+            check_sequence_repetition(
+                request.output_token_ids,
+                repetition_detection,
+            )
         )
-    ):
+
+    if has_repetition:
         request.status = RequestStatus.FINISHED_REPETITION
         request.stop_reason = "repetition_detected"
         return True

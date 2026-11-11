@@ -14,7 +14,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RepetitionDetectionParams, SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
@@ -132,6 +132,7 @@ class TestStreamingScheduler(unittest.TestCase):
                 assert session.sampling_params is continuation.sampling_params
                 assert output.new_token_ids == [STOP_TOKEN]
                 assert output.finish_reason == FinishReason.STOP
+                assert output.stop_reason == STOP_TOKEN
                 assert output.new_logprobs is not None, (
                     "The finishing chunk requested logprobs; the continuation's "
                     "settings must not suppress them"
@@ -146,6 +147,60 @@ class TestStreamingScheduler(unittest.TestCase):
                     output.new_logprobs.sampled_token_ranks,
                     logprobs.sampled_token_ranks,
                 )
+
+    def test_repetition_segment_reset(self):
+        scheduler = create_scheduler()
+        scheduler.scheduler_config.enable_rolling_hash_repetition_detection = True
+        scheduler.max_model_len = 8192
+        session = DummyRequest("session", prompt_token_ids=[1, 2], max_tokens=6000)
+        scheduler.add_request(session)
+        next_segment = DummyRequest("session", prompt_token_ids=[3], max_tokens=1)
+        next_segment.sampling_params.repetition_detection = RepetitionDetectionParams()
+        scheduler.add_request(next_segment)
+        output = scheduler.schedule()
+        result = scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[session.request_id],
+                req_id_to_index={session.request_id: 0},
+                sampled_token_ids=[[7] * 5137],
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )[0].outputs[0]
+        assert result.new_token_ids == [7] * 5136
+        assert result.finish_reason == FinishReason.REPETITION
+        assert result.stop_reason == "repetition_detected"
+        assert session.status == RequestStatus.WAITING
+        assert session.repetition_detector is None
+        output = scheduler.schedule()
+        next_result = scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[session.request_id],
+                req_id_to_index={session.request_id: 0},
+                sampled_token_ids=[[8]],
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )[0].outputs[0]
+        assert next_result.finish_reason == FinishReason.LENGTH
+        assert next_result.stop_reason is None
+        assert result.stop_reason == "repetition_detected"
+
+    def test_repetition_waiting_for_streaming_input_releases_detector(self):
+        scheduler = create_scheduler()
+        scheduler.scheduler_config.enable_rolling_hash_repetition_detection = True
+        scheduler.max_model_len = 8192
+        session = DummyRequest("session", prompt_token_ids=[1], max_tokens=6000)
+        scheduler.add_request(session)
+        assert scheduler._update_request_with_output(session, [7] * 5200)[1]
+        assert not scheduler._handle_stopped_request(session)
+        assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert session.repetition_detector is None
+        next_segment = DummyRequest("session", prompt_token_ids=[3], max_tokens=1)
+        scheduler.add_request(next_segment)
+        assert session.stop_reason is None
 
     def test_add_request(self):
         scheduler = create_scheduler()

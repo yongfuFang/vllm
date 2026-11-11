@@ -343,6 +343,68 @@ def test_request_stream_interval_raises_but_not_below_engine_default(
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("output_kind", list(RequestOutputKind))
+@pytest.mark.parametrize(
+    ("finish_reason", "expected", "stop_reason"),
+    [
+        (FinishReason.REPETITION, "stop", "repetition_detected"),
+        (FinishReason.STOP, "stop", 3),
+        (FinishReason.LENGTH, "length", None),
+        (FinishReason.ABORT, "abort", None),
+        (FinishReason.ERROR, "error", None),
+        (None, None, None),
+    ],
+)
+def test_finish_reason_normalization_preserves_internal_stats(
+    output_kind: RequestOutputKind,
+    finish_reason: FinishReason | None,
+    expected: str | None,
+    stop_reason: int | str | None,
+):
+    processor = OutputProcessor(tokenizer=None, log_stats=True)
+    request = EngineCoreRequest(
+        request_id="request-int",
+        external_req_id="request-ext",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        sampling_params=SamplingParams(detokenize=False, output_kind=output_kind),
+        pooling_params=None,
+        arrival_time=time.time(),
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    processor.add_request(request, None)
+    core_output = EngineCoreOutput(
+        request_id=request.request_id,
+        new_token_ids=[3],
+        finish_reason=finish_reason,
+        stop_reason=stop_reason,
+    )
+    stats = IterationStats()
+    result = processor.process_outputs([core_output], time.monotonic(), stats)
+
+    assert core_output.finish_reason == finish_reason
+    if finish_reason is not None:
+        assert len(stats.finished_requests) == 1
+        assert stats.finished_requests[0].finish_reason == finish_reason
+    else:
+        assert not stats.finished_requests
+        if output_kind == RequestOutputKind.FINAL_ONLY:
+            assert not result.request_outputs
+            return
+
+    assert len(result.request_outputs) == 1
+    output = result.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    assert output.finished == (finish_reason is not None)
+    assert output.outputs[0].finish_reason == expected
+    assert output.outputs[0].stop_reason == stop_reason
+    assert output.outputs[0].token_ids == [3]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
 def test_aigw_cache_breakdown_and_finished_timestamp_are_forwarded_once():
     output_processor = OutputProcessor(tokenizer=None, log_stats=True)
     detokenizer = MagicMock()

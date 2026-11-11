@@ -216,6 +216,9 @@ class SchedulerConfig:
     while a larger value (e.g., 10) reduces host overhead and may increase throughput
     by batching multiple tokens before sending."""
 
+    enable_rolling_hash_repetition_detection: bool = False
+    """Enable rolling hash repetition detection for all generation requests."""
+
     @staticmethod
     def default_factory(**kwargs):
         """Create a `SchedulerConfig` with default values for its `InitVar`s."""

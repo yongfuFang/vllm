@@ -3,10 +3,171 @@
 import pytest
 
 from vllm.sampling_params import RepetitionDetectionParams, SamplingParams
+from vllm.v1.core.rolling_hash import check_rolling_hash_repetition
 from vllm.v1.core.sched.utils import check_sequence_repetition, check_stop
 from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize(
+    "window,threshold,tokens,expected",
+    [
+        (2, 2, [1, 2, 9, 1, 2], 5),
+        (2, 3, [7, 7, 7, 7, 8], 4),
+        (1, 3, [7, 8, 7, 9, 7], 5),
+        (2, 2, [1, 132, 999, 2, 1], None),
+        (2, 2, [1, 132, 999, 2, 1, 1, 132], 7),
+    ],
+)
+def test_rolling_hash_counts_exact_windows(window, threshold, tokens, expected):
+    from vllm.v1.core.rolling_hash import RollingHashDetector
+
+    for split in range(len(tokens) + 1):
+        detector = RollingHashDetector(window, threshold, start_index=0)
+        first_span = detector.update(tokens[:split])
+        span = detector.update(tokens)
+        assert span == expected
+        assert first_span in (None, expected)
+        assert detector.update(tokens) == expected
+
+
+def test_rolling_hash_span_excludes_prefix_and_includes_gaps():
+    from vllm.v1.core.rolling_hash import RollingHashDetector
+
+    detector = RollingHashDetector(2, 2, start_index=2)
+    tokens = [90, 91, 9, 1, 2, 8, 1, 2]
+    assert detector.update(tokens[:-1]) is None
+    assert detector.update(tokens) == 5
+    assert detector.update(tokens + [1, 2]) == 5
+
+
+def test_rolling_hash_tracks_windows_beyond_collision_index_threshold():
+    from vllm.v1.core.rolling_hash import RollingHashDetector
+
+    detector = RollingHashDetector(2, 2, start_index=0)
+    # All nine target windows hash to 2000; none may be ignored or conflated.
+    tokens = [
+        token
+        for index in range(9)
+        for token in (index, 2000 - 131 * index, 3000 + index)
+    ]
+    assert detector.update(tokens) is None
+    assert detector.update(tokens + [8, 952]) == 5
+
+
+def test_rolling_hash_indexed_collisions_survive_eviction(monkeypatch):
+    import vllm.v1.core.rolling_hash as rolling_hash
+
+    monkeypatch.setattr(rolling_hash, "_MOD", 1)
+    monkeypatch.setattr(rolling_hash.RollingHashDetector, "MAX_CANDIDATES", 9)
+    detector = rolling_hash.RollingHashDetector(2, 2, start_index=0)
+    tokens = list(range(20))
+    assert detector.update(tokens) is None
+    assert detector.update(tokens + [99, 18]) is None
+    assert detector.update(tokens + [99, 18, 19]) == 5
+
+
+@pytest.mark.parametrize("capacity,tokens", [(2, [1, 2, 3, 2]), (3, [1, 2, 3, 4, 3])])
+def test_rolling_hash_collisions_keep_retained_windows_when_full(
+    monkeypatch, capacity, tokens
+):
+    import vllm.v1.core.rolling_hash as rolling_hash
+
+    monkeypatch.setattr(rolling_hash, "_MOD", 1)
+    monkeypatch.setattr(rolling_hash.RollingHashDetector, "MAX_CANDIDATES", capacity)
+    detector = rolling_hash.RollingHashDetector(1, 2, start_index=0)
+    assert detector.update(tokens[:-1]) is None
+    assert detector.update(tokens) == 3
+
+
+def test_rolling_hash_refreshes_recent_matches(monkeypatch):
+    from vllm.v1.core.rolling_hash import RollingHashDetector
+
+    monkeypatch.setattr(RollingHashDetector, "MAX_CANDIDATES", 3)
+    detector = RollingHashDetector(1, 3, start_index=0)
+    assert detector.update([1, 2, 3, 1, 4]) is None
+    assert detector.update([1, 2, 3, 1, 4, 1]) == 6
+
+
+def test_rolling_hash_eviction_restarts_count_and_span(monkeypatch):
+    from vllm.v1.core.rolling_hash import RollingHashDetector
+
+    monkeypatch.setattr(RollingHashDetector, "MAX_CANDIDATES", 3)
+    detector = RollingHashDetector(1, 3, start_index=0)
+    tokens = [1, 1, 2, 3, 4]
+    assert detector.update(tokens) is None
+    assert detector.update(tokens + [1, 1]) is None
+    assert detector.update(tokens + [1, 1, 1]) == 3
+
+
+@pytest.mark.parametrize("capacity,period,expected", [(1, 1, 3), (3, 1, 3), (3, 3, 7)])
+def test_rolling_hash_full_table_admits_new_loops(
+    monkeypatch, capacity, period, expected
+):
+    from vllm.v1.core.rolling_hash import RollingHashDetector
+
+    monkeypatch.setattr(RollingHashDetector, "MAX_CANDIDATES", capacity)
+    detector = RollingHashDetector(1, 3, start_index=0)
+    tokens = [token for token in range(10, 10 + capacity) for _ in range(2)]
+    loop = list(range(1, period + 1)) * 3
+    assert detector.update(tokens + loop[: expected - 1]) is None
+    assert detector.update(tokens + loop[:expected]) == expected
+
+
+def _rolling_request(*, min_tokens=0):
+    return Request(
+        request_id="rolling",
+        prompt_token_ids=[7] * 20,
+        pooling_params=None,
+        sampling_params=SamplingParams(
+            max_tokens=20000,
+            min_tokens=min_tokens,
+        ),
+    )
+
+
+@pytest.mark.parametrize("period,expected", [(1, 5136), (2, 5145)])
+def test_rolling_hash_default_gate_and_trigger_length(period, expected):
+    request = _rolling_request()
+    for index in range(expected):
+        request.append_output_token_ids(10 + index % period)
+        assert check_stop(request, 30000, True) == (index + 1 == expected)
+        if index + 1 < 5000:
+            assert request.repetition_detector is None
+    assert request.status == RequestStatus.FINISHED_REPETITION
+    assert request.stop_reason == "repetition_detected"
+    assert check_rolling_hash_repetition(request) == expected - 4999
+
+
+@pytest.mark.parametrize("min_tokens,expected", [(5005, 5136), (6000, 6000)])
+def test_rolling_hash_fixed_start_respects_min_tokens(
+    min_tokens, expected, caplog_vllm
+):
+    caplog_vllm.set_level("INFO", logger="vllm.v1.core.sched.utils")
+    request = _rolling_request(min_tokens=min_tokens)
+    for length in range(1, expected + 1):
+        request.append_output_token_ids(7)
+        assert check_stop(request, 30000, True) == (length == expected)
+        if length < min_tokens:
+            assert request.repetition_detector is None
+    assert check_rolling_hash_repetition(request) == 137
+    assert f"output_tokens={expected} repetition_span_tokens=137" in caplog_vllm.text
+
+
+def test_rolling_hash_shared_params_do_not_share_or_mutate_state():
+    first = _rolling_request()
+    second = _rolling_request()
+    second.sampling_params = first.sampling_params
+    first.append_output_token_ids([7] * 5135)
+    second.append_output_token_ids([7] * 5135)
+    assert not check_stop(first, 30000, True)
+    assert not check_stop(second, 30000, True)
+    first.append_output_token_ids(7)
+    assert check_stop(first, 30000, True)
+    assert not check_stop(second, 30000, True)
+    assert first.sampling_params.repetition_detection is None
+
 
 # ============================================================================
 # UNIT TESTS - check_sequence_repetition function

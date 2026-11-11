@@ -698,6 +698,10 @@ class EngineArgs:
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
 
+    enable_rolling_hash_repetition_detection: bool = (
+        SchedulerConfig.enable_rolling_hash_repetition_detection
+    )
+
     watermark: float = SchedulerConfig.watermark
 
     disable_hybrid_kv_cache_manager: bool | None = (
@@ -1786,6 +1790,10 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--stream-interval", **scheduler_kwargs["stream_interval"]
         )
+        scheduler_group.add_argument(
+            "--enable-rolling-hash-repetition-detection",
+            **scheduler_kwargs["enable_rolling_hash_repetition_detection"],
+        )
 
         # Compilation arguments
         compilation_kwargs = get_kwargs(CompilationConfig)
@@ -2651,6 +2659,9 @@ class EngineArgs:
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             stream_interval=self.stream_interval,
+            enable_rolling_hash_repetition_detection=(
+                self.enable_rolling_hash_repetition_detection
+            ),
         )
 
         if not model_config.is_multimodal_model and self.default_mm_loras:

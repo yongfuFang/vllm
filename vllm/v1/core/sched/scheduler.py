@@ -1689,6 +1689,7 @@ class Scheduler(SchedulerInterface):
         session.arrival_time = update.arrival_time
         session.sampling_params = update.sampling_params
         session.max_tokens = update.max_tokens
+        session.stop_reason = None
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
@@ -2246,6 +2247,7 @@ class Scheduler(SchedulerInterface):
                 new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
 
             finish_reason = None
+            stop_reason = request.stop_reason
             if stopped:
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
@@ -2314,7 +2316,7 @@ class Scheduler(SchedulerInterface):
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
                         pooling_output=pooler_output,
-                        stop_reason=request.stop_reason,
+                        stop_reason=stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
                         spec_decode_metrics=(
@@ -2532,6 +2534,7 @@ class Scheduler(SchedulerInterface):
             request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
             self.num_waiting_for_streaming_input += 1
 
+        request.repetition_detector = None
         self._enqueue_waiting_request(request)
         return False
 
@@ -2548,7 +2551,11 @@ class Scheduler(SchedulerInterface):
 
             # Check for stop and update request state.
             # This must be called before we make the EngineCoreOutput.
-            stopped = check_stop(request, self.max_model_len)
+            stopped = check_stop(
+                request,
+                self.max_model_len,
+                self.scheduler_config.enable_rolling_hash_repetition_detection,
+            )
             if stopped:
                 del new_token_ids[num_new:]  # Trim new tokens if needed.
                 break
@@ -2790,6 +2797,7 @@ class Scheduler(SchedulerInterface):
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        request.repetition_detector = None
         self._inflight_prefills.discard(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)

@@ -36,7 +36,11 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.pooling_params import PoolingParams
-from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.sampling_params import (
+    RepetitionDetectionParams,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
@@ -66,6 +70,7 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
+    LogprobsLists,
     ModelRunnerOutput,
     SamplingMaskLists,
     make_empty_encoder_model_runner_output,
@@ -76,6 +81,116 @@ from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputM
 from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize("split", [4999, 5001, 5135])
+def test_rolling_hash_batch_gate_and_logprobs_truncation(split):
+    scheduler = create_scheduler(
+        repetition_detection_config=dict(enable_rolling_hash_repetition_detection=True)
+    )
+    scheduler.max_model_len = 8192
+    request = create_requests(num_requests=1, max_tokens=6000)[0]
+    request.sampling_params.logprobs = 1
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    _model_output(scheduler, output, [[7] * split])
+    if split < 5000:
+        assert request.repetition_detector is None
+    output = scheduler.schedule()
+    tokens = [7] * (5140 - split)
+    result = scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            req_id_to_index={request.request_id: 0},
+            sampled_token_ids=[tokens],
+            prompt_logprobs_dict={},
+            pooler_output=[],
+            logprobs=LogprobsLists(
+                np.array(tokens)[:, None],
+                np.zeros((len(tokens), 1)),
+                np.ones(len(tokens)),
+            ),
+        ),
+    )[0].outputs[0]
+    assert request.status == RequestStatus.FINISHED_REPETITION
+    assert list(request.output_token_ids) == [7] * 5136
+    assert result.new_token_ids == [7] * (5136 - split)
+    assert len(result.new_logprobs.logprobs) == 5136 - split
+    assert result.finish_reason == FinishReason.REPETITION
+    assert result.stop_reason == "repetition_detected"
+    assert request.repetition_detector is None
+
+
+@pytest.mark.parametrize(
+    "enabled,explicit,expected_length,expected_reason",
+    [
+        (False, None, 5200, None),
+        (True, None, 5136, "repetition_detected"),
+        (False, RepetitionDetectionParams(), 5200, None),
+        (
+            True,
+            RepetitionDetectionParams(),
+            5136,
+            "repetition_detected",
+        ),
+        (
+            False,
+            RepetitionDetectionParams(max_pattern_size=1, min_count=3),
+            3,
+            "repetition_detected",
+        ),
+        (
+            True,
+            RepetitionDetectionParams(max_pattern_size=1, min_count=3),
+            5136,
+            "repetition_detected",
+        ),
+        (
+            True,
+            RepetitionDetectionParams(max_pattern_size=1, min_count=6000),
+            5136,
+            "repetition_detected",
+        ),
+        (
+            True,
+            RepetitionDetectionParams(max_pattern_size=1, min_count=5136),
+            5136,
+            "repetition_detected",
+        ),
+    ],
+)
+def test_rolling_hash_engine_switch_selects_detection_method(
+    enabled, explicit, expected_length, expected_reason
+):
+    scheduler = create_scheduler(
+        repetition_detection_config=dict(
+            enable_rolling_hash_repetition_detection=enabled
+        )
+    )
+    scheduler.max_model_len = 8192
+    request = create_requests(num_requests=1, max_tokens=6000)[0]
+    request.sampling_params.repetition_detection = explicit
+    stopped = scheduler._update_request_with_output(request, [7] * 5200)[1]
+    assert stopped == (expected_reason is not None)
+    assert request.num_output_tokens == expected_length
+    assert request.stop_reason == expected_reason
+
+
+@pytest.mark.parametrize("delay_free", [False, True])
+def test_rolling_hash_abort_releases_state_before_kv_blocks(delay_free):
+    scheduler = create_scheduler(
+        repetition_detection_config=dict(enable_rolling_hash_repetition_detection=True)
+    )
+    scheduler.max_model_len = 8192
+    request = create_requests(num_requests=1, max_tokens=6000)[0]
+    scheduler.add_request(request)
+    scheduler._update_request_with_output(request, [7] * 5000)
+    assert request.repetition_detector is not None
+    request.status = RequestStatus.FINISHED_ABORTED
+    scheduler._free_request(request, delay_free_blocks=delay_free)
+    assert request.repetition_detector is None
+    assert (request.request_id in scheduler.requests) == delay_free
 
 
 def test_make_scheduled_encoder_input_stats_output_embeddings():

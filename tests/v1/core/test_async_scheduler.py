@@ -18,6 +18,33 @@ from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 pytestmark = pytest.mark.cpu_test
 
 
+def test_rolling_hash_async_preemption_preserves_committed_counts():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        repetition_detection_config=dict(enable_rolling_hash_repetition_detection=True),
+    )
+    scheduler.max_model_len = 8192
+    request = create_requests(num_requests=1, max_tokens=6000)[0]
+    request.append_output_token_ids([7] * 5133)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    model_output = _make_model_runner_output(output)
+    model_output.sampled_token_ids = [[7]]
+    scheduler.update_from_output(output, model_output)
+    detector = request.repetition_detector
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    assert request.repetition_detector is detector
+    for expected_stop in (False, True):
+        output = scheduler.schedule()
+        model_output = _make_model_runner_output(output)
+        model_output.sampled_token_ids = [[7]]
+        result = scheduler.update_from_output(output, model_output)[0].outputs[0]
+        assert (result.finish_reason is not None) == expected_stop
+    assert list(request.output_token_ids) == [7] * 5136
+    assert request.repetition_detector is None
+
+
 def _make_model_runner_output(
     scheduler_output: SchedulerOutput,
 ) -> ModelRunnerOutput:
