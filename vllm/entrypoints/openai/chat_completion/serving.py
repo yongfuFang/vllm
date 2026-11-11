@@ -816,15 +816,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     # if the model is finished generating
                     else:
                         # Send the finish response for each request.n only once
-                        # In OpenAI's API, when a tool is called, the
-                        # finish_reason is:
-                        # "tool_calls" for "auto" or "required" tool calls,
-                        # and "stop" for named tool calls.
-                        if (
-                            tools_streamed[i]
-                            and not tool_choice_function_name
-                            and output.finish_reason == "stop"
-                        ):
+                        # Report tool calls on a normal stop, preserving length
+                        # and other terminal reasons.
+                        if tools_streamed[i] and output.finish_reason == "stop":
                             finish_reason_ = "tool_calls"
                         else:
                             finish_reason_ = (
@@ -1150,12 +1144,10 @@ class OpenAIServingChat(GenerateBaseServing):
             # metadata cached on the reasoning parser.
             message = self._finalize_response_message(message, parser=parser)
 
-            # In OpenAI's API, when a tool is called, the finish_reason is:
-            # "tool_calls" for "auto" or "required" tool calls,
-            # and "stop" for named tool calls.
-            is_finish_reason_tool_calls = output.finish_reason == "stop" and (
-                auto_tools_called
-                or (request.tool_choice == "required" and bool(tool_calls))
+            # Report tool calls on a normal stop, preserving length and other
+            # terminal reasons.
+            is_finish_reason_tool_calls = output.finish_reason == "stop" and bool(
+                message.tool_calls
             )
 
             routed_experts_b64 = (

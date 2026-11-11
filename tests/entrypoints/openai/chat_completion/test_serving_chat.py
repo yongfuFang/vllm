@@ -725,22 +725,33 @@ async def _collect_metrics_stream_chunks(
 @pytest.mark.asyncio
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        "auto",
+        "required",
+        pytest.param(
+            {"type": "function", "function": {"name": "get_weather"}}, id="named"
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     ("stream", "complete_arguments", "finish_reason", "stop_reason", "expected"),
     [
         (False, False, "stop", "repetition_detected", "stop"),
+        (False, True, "stop", "repetition_detected", "tool_calls"),
         (False, False, "stop", 264, "stop"),
         (False, False, "length", None, "length"),
         (False, True, "stop", None, "tool_calls"),
         (False, True, "length", None, "length"),
         (True, True, "stop", None, "tool_calls"),
+        (True, True, "stop", "repetition_detected", "tool_calls"),
         (True, True, "length", None, "length"),
         (True, False, "length", None, "length"),
     ],
 )
 async def test_tool_choice_preserves_length_and_requires_parsed_calls(
-    tool_choice: str,
+    tool_choice: str | dict[str, Any],
     stream: bool,
     complete_arguments: bool,
     finish_reason: str,
