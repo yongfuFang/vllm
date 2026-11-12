@@ -63,6 +63,8 @@ class NoSignalServer(uvicorn.Server):
         super().__init__(config)
         self.peer_loads = peer_loads
         self._accept_tasks: set[asyncio.Task] = set()
+        self._listen_tasks: set[asyncio.Task] = set()
+        self._listen_sockets: list[socket.socket] = []
         self._connecting = 0
 
     @contextlib.contextmanager
@@ -88,15 +90,32 @@ class NoSignalServer(uvicorn.Server):
         if not self.started:  # lifespan startup failed (uvicorn < 0.50)
             return
         self._publish_load()
+        self._listen_sockets = list(sockets)
         for sock in sockets:
             sock.listen(self.config.backlog)
             sock.setblocking(False)
-            self._track(self._accept(sock))
+            self._listen_tasks.add(self._track(self._accept(sock)))
 
-    def _track(self, coro) -> None:
+    def _track(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
         self._accept_tasks.add(task)
         task.add_done_callback(self._accept_tasks.discard)
+        task.add_done_callback(self._listen_tasks.discard)
+        return task
+
+    def stop_accepting(self) -> None:
+        """Close the listeners and idle connections; in-flight requests finish."""
+        logger.info_once("[shutdown] API server: no longer accepting new connections")
+        if self.peer_loads is not None:
+            self.peer_loads[0][self.peer_loads[1]] = _NOT_ACCEPTING
+        for task in self._listen_tasks:
+            task.cancel()
+        for sock in self._listen_sockets:
+            sock.close()
+        for server in getattr(self, "servers", ()):
+            server.close()
+        for connection in list(self.server_state.connections):
+            connection.shutdown()
 
     async def _accept(self, sock: socket.socket) -> None:
         loop = asyncio.get_running_loop()
@@ -258,11 +277,10 @@ async def serve_http(
     async def dummy_shutdown() -> None:
         pass
 
-    loop.add_signal_handler(signal.SIGINT, signal_handler)
-    loop.add_signal_handler(signal.SIGTERM, signal_handler)
-
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
+
+        server.stop_accepting()
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
@@ -287,9 +305,14 @@ async def serve_http(
         if ssl_cert_refresher:
             ssl_cert_refresher.stop()
 
-    shutdown_task = loop.create_task(handle_shutdown())
-
+    shutdown_task = None
     try:
+        loop.add_signal_handler(signal.SIGINT, signal_handler)
+        loop.add_signal_handler(signal.SIGTERM, signal_handler)
+        # Sent by the multi-API-server launcher before it drains the engines.
+        loop.add_signal_handler(signal.SIGUSR1, server.stop_accepting)
+        shutdown_task = loop.create_task(handle_shutdown())
+
         await server_task
         return dummy_shutdown()
     except asyncio.CancelledError:
@@ -305,7 +328,8 @@ async def serve_http(
         logger.info_once("[shutdown] API server: shutting down FastAPI HTTP server")
         return server.shutdown()
     finally:
-        shutdown_task.cancel()
+        if shutdown_task is not None:
+            shutdown_task.cancel()
         if watchdog_task is not None:
             watchdog_task.cancel()
 
