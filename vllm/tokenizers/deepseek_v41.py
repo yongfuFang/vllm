@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+from collections.abc import Iterator
 from typing import Any
 
 from transformers import TokenizersBackend
@@ -20,7 +21,12 @@ from .protocol import TokenizerLike
 def _normalize_messages(
     messages: list[ChatCompletionMessageParam],
 ) -> list[dict[str, Any]]:
-    result = [dict(message) for message in copy.deepcopy(messages)]
+    result: list[dict[str, Any]] = []
+    for original_message in messages:
+        content = original_message.get("content")
+        if isinstance(content, Iterator):
+            original_message["content"] = list(content)
+        result.append(dict(copy.deepcopy(original_message)))
     for message in result:
         role = message.get("role")
         if role not in ("system", "developer", "user", "assistant", "tool"):
