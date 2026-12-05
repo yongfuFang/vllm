@@ -233,7 +233,7 @@ def test_scheduler_uses_finalized_prefill_stats_for_observability() -> None:
     scheduler.kv_cache_manager.take_events.return_value = None
     scheduler.kv_event_publisher = Mock()
     scheduler.finished_req_ids_dict = {}
-    scheduler.grammar_compile_error_reqs = set()
+    scheduler.grammar_compile_error_reqs = {}
     scheduler.recompute_kv_load_failures = False
     scheduler.defer_block_free = False
     scheduler.sync_pp_spec = False

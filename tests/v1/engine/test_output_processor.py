@@ -19,11 +19,13 @@ from tests.v1.engine.utils import (
 )
 from vllm import PoolingParams
 from vllm.config.watermarking import WatermarkConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
     CompletionOutput,
     PoolingRequestOutput,
+    RequestError,
     RequestOutput,
     SamplingMask,
     WeightVersionSpan,
@@ -1864,6 +1866,49 @@ def test_request_output_add_merges_delta_sampling_masks():
 
     assert merged.outputs[0].token_ids == [10, 20]
     assert merged.outputs[0].sampling_mask.token_ids == [[10, 11], [20]]
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("streaming_input", [False, True])
+def test_grammar_compile_error_reaches_only_affected_queue(streaming_input: bool):
+    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    params = SamplingParams(detokenize=False)
+    failed = RequestOutputCollector(params.output_kind, "invalid")
+    healthy = RequestOutputCollector(params.output_kind, "valid")
+    for queue in (failed, healthy):
+        request = EngineCoreRequest(
+            request_id=queue.request_id,
+            external_req_id=queue.request_id,
+            prompt_token_ids=[1],
+            mm_features=None,
+            sampling_params=params,
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            resumable=queue is failed and streaming_input,
+        )
+        processor.add_request(request, prompt=None, queue=queue)
+
+    error = RequestError("validation_error", "Invalid structured outputs: bad grammar")
+    result = processor.process_outputs(
+        [
+            EngineCoreOutput(
+                failed.request_id, [], finish_reason=FinishReason.ERROR, error=error
+            ),
+            EngineCoreOutput(healthy.request_id, [42], finish_reason=FinishReason.STOP),
+        ]
+    )
+
+    with pytest.raises(VLLMValidationError) as exc_info:
+        failed.get_nowait()
+    assert str(exc_info.value) == error.message
+    output = healthy.get_nowait()
+    assert isinstance(output, RequestOutput) and output.finished
+    assert output.outputs[0].token_ids == [42]
+    assert result.reqs_to_abort == ([failed.request_id] if streaming_input else [])
+    assert not processor.has_unfinished_requests()
 
 
 @pytest.mark.skip_global_cleanup

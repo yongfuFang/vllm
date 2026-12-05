@@ -11,6 +11,7 @@ import msgspec
 import numpy as np
 import torch
 
+from vllm.outputs import RequestError
 from vllm.config.kv_events import KVEventsConfig
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -274,6 +275,8 @@ class EngineCoreOutput(
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None
+
+    error: RequestError | None = None
 
 
 class UtilityOutput(
