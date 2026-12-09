@@ -16,6 +16,7 @@ from transformers import AutoTokenizer
 from vllm.config import StructuredOutputsConfig, VllmConfig
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
+from vllm.v1.structured_output.utils import allocate_token_bitmask
 
 TOKENIZER = "openai-community/gpt2"
 VOCAB_SIZE = 50257
@@ -54,8 +55,8 @@ def test_request_stop_tokens_gated_to_grammar_terminal(backend: XgrammarBackend)
     for grammar in (default, override):
         assert grammar.accept_tokens("req", [QUOTE])
 
-    bm_default = backend.allocate_token_bitmask(1)
-    bm_override = backend.allocate_token_bitmask(1)
+    bm_default = allocate_token_bitmask(1, VOCAB_SIZE)
+    bm_override = allocate_token_bitmask(1, VOCAB_SIZE)
     default.fill_bitmask(bm_default, 0)
     override.fill_bitmask(bm_override, 0)
 
@@ -80,3 +81,81 @@ def test_request_stop_tokens_gated_to_grammar_terminal(backend: XgrammarBackend)
     assert _token_allowed(bm_override[0], LETTER)
     assert _token_allowed(bm_default[0], EOS)
     assert _token_allowed(bm_override[0], EOS)
+
+
+@pytest.fixture(scope="module")
+def qwen_tokenizer():
+    return AutoTokenizer.from_pretrained(QWEN_TOKENIZER)
+
+
+@pytest.fixture(scope="module")
+def qwen_backend(qwen_tokenizer) -> XgrammarBackend:
+    vllm_config = VllmConfig(
+        structured_outputs_config=StructuredOutputsConfig(backend="xgrammar")
+    )
+    return XgrammarBackend(
+        vllm_config, tokenizer=qwen_tokenizer, vocab_size=QWEN_VOCAB_SIZE
+    )
+
+
+@pytest.mark.parametrize(
+    "request_type, grammar_spec",
+    [
+        (StructuredOutputOptions.JSON, '{"type": "string"}'),
+        (StructuredOutputOptions.REGEX, '"[^"]*"'),
+        (StructuredOutputOptions.GRAMMAR, 'root ::= "\\"" [^"]* "\\""'),
+    ],
+)
+def test_special_tokens_masked_until_grammar_ends(
+    qwen_backend: XgrammarBackend, qwen_tokenizer, request_type, grammar_spec
+):
+    grammar = qwen_backend.compile_grammar(
+        request_type, grammar_spec, stop_token_ids={IM_END, ENDOFTEXT}
+    )
+    bitmask = allocate_token_bitmask(1, QWEN_VOCAB_SIZE)
+
+    text = qwen_tokenizer.encode('"The company is', add_special_tokens=False)
+    assert grammar.accept_tokens("req", text)
+    grammar.fill_bitmask(bitmask, 0)
+    for token_id in (IM_START, IM_END, ENDOFTEXT):
+        assert not _token_allowed(bitmask[0], token_id)
+
+    quote = qwen_tokenizer.encode('"', add_special_tokens=False)
+    assert grammar.accept_tokens("req", quote)
+    grammar.fill_bitmask(bitmask, 0)
+    assert not _token_allowed(bitmask[0], IM_START)
+    assert _token_allowed(bitmask[0], IM_END)
+    assert _token_allowed(bitmask[0], ENDOFTEXT)
+
+
+@pytest.mark.parametrize(
+    "request_type, grammar_spec",
+    [
+        (
+            StructuredOutputOptions.STRUCTURAL_TAG,
+            json.dumps(
+                {
+                    "type": "structural_tag",
+                    "format": {
+                        "type": "tag",
+                        "begin": "<|im_start|>",
+                        "content": {
+                            "type": "json_schema",
+                            "json_schema": {"type": "string"},
+                        },
+                        "end": "\n",
+                    },
+                }
+            ),
+        ),
+        (StructuredOutputOptions.GRAMMAR, f'start: <[{IM_START}]> "assistant"'),
+    ],
+)
+def test_token_naming_grammars_can_emit_special_tokens(
+    qwen_backend: XgrammarBackend, request_type, grammar_spec
+):
+    grammar = qwen_backend.compile_grammar(request_type, grammar_spec)
+    bitmask = allocate_token_bitmask(1, QWEN_VOCAB_SIZE)
+    grammar.fill_bitmask(bitmask, 0)
+    assert _token_allowed(bitmask[0], IM_START)
+    assert grammar.accept_tokens("req", [IM_START])

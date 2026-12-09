@@ -17,6 +17,13 @@ from vllm.sampling_params import (
 )
 from vllm.tokenizers import mistral as mistral_tokenizers
 from vllm.v1.structured_output import backend_guidance
+from vllm.v1.structured_output.backend_lm_format_enforcer import (
+    validate_structured_output_request_lm_format_enforcer,
+)
+from vllm.v1.structured_output.backend_outlines import (
+    validate_structured_output_request_outlines,
+)
+from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
 
 pytestmark = pytest.mark.cpu_test
 
