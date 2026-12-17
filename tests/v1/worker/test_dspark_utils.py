@@ -11,7 +11,10 @@ from vllm.config import ParallelConfig
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.worker.gpu import model_runner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.dspark.utils import _get_dspark_parallel_config
+from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
+    _get_dspark_additional_config,
+    _get_dspark_parallel_config,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -87,6 +90,22 @@ def test_dspark_parallel_config_eplb_by_model_type(
         assert draft_config.eplb_config is target_config.eplb_config
     else:
         assert draft_config.eplb_config is not target_config.eplb_config
+
+
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_dspark_load_collection_phase_is_draft_specific(enable_eplb):
+    target = {
+        "eplb_config": {"load_collection_phase": "prefill", "stair_config": {}},
+        "deepgemm_mega_moe": True,
+    }
+    draft = _get_dspark_additional_config(target, enable_eplb=enable_eplb)
+
+    assert target["eplb_config"]["load_collection_phase"] == "prefill"
+    assert draft["deepgemm_mega_moe"] is True
+    if enable_eplb:
+        assert draft == target
+    else:
+        assert draft["eplb_config"] == {"stair_config": {}}
 
 
 @pytest.mark.parametrize("pcp_size", [1, 4])

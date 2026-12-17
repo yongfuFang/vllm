@@ -4,6 +4,7 @@
 import torch.nn as nn
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
+from vllm.config.utils import SupportsHash
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.models.deepseek_v4.common.eplb_util import dspark_draft_supports_eplb
@@ -69,6 +70,23 @@ def _get_dspark_parallel_config(
     )
 
 
+def _get_dspark_additional_config(
+    additional_config: dict | SupportsHash, *, enable_eplb: bool
+) -> dict | SupportsHash:
+    """Keep target-only load collection settings out of non-EPLB drafts."""
+    if enable_eplb or not isinstance(additional_config, dict):
+        return additional_config
+    eplb_config = additional_config.get("eplb_config")
+    if not isinstance(eplb_config, dict) or "load_collection_phase" not in eplb_config:
+        return additional_config
+
+    # VllmConfig validates the draft during replace. Copy both levels so the
+    # target continues to collect expert loads for its selected phase.
+    draft_eplb = eplb_config.copy()
+    del draft_eplb["load_collection_phase"]
+    return {**additional_config, "eplb_config": draft_eplb}
+
+
 def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
@@ -90,12 +108,17 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         vllm_config.attention_config.backend,
     )
 
+    draft_parallel_config = _get_dspark_parallel_config(
+        vllm_config.parallel_config,
+        speculative_config.draft_parallel_config.tensor_parallel_size,
+        draft_model_config,
+    )
     draft_vllm_config = replace(
         vllm_config,
-        parallel_config=_get_dspark_parallel_config(
-            vllm_config.parallel_config,
-            speculative_config.draft_parallel_config.tensor_parallel_size,
-            draft_model_config,
+        parallel_config=draft_parallel_config,
+        additional_config=_get_dspark_additional_config(
+            vllm_config.additional_config,
+            enable_eplb=draft_parallel_config.enable_eplb,
         ),
         attention_config=replace(
             vllm_config.attention_config,
